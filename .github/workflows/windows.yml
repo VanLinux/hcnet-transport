@@ -14,46 +14,59 @@ permissions:
   contents: read
 
 jobs:
-  installer:
-    runs-on: windows-2025
+  build:
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
-      - name: Obtener los componentes del instalador
-        shell: pwsh
+      - name: Construir el instalador x64
+        shell: bash
         run: |
-          $downloads = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\hcnet-downloads"
-          $assets = @{
-            "python-3.13.17-embed-amd64.zip" = "https://www.python.org/ftp/python/3.13.17/python-3.13.17-embed-amd64.zip"
-            "sumo-win64-1.28.0.zip" = "https://sumo.dlr.de/releases/1.28.0/sumo-win64-1.28.0.zip"
-            "LGPL-3.0.txt" = "https://www.gnu.org/licenses/lgpl-3.0.txt"
-            "nsis-3.11.zip" = "https://downloads.sourceforge.net/project/nsis/NSIS%203/3.11/nsis-3.11.zip"
-          }
-          foreach ($asset in $assets.GetEnumerator()) {
-            curl.exe --fail --silent --show-error --location --retry 2 $asset.Value -o (Join-Path $downloads.FullName $asset.Key)
-            if ($LASTEXITCODE) { throw "No se pudo descargar $($asset.Key)" }
-          }
-          $nsisZip = Join-Path $downloads.FullName "nsis-3.11.zip"
-          if ((Get-FileHash $nsisZip).Hash.ToLowerInvariant() -ne "c7d27f780ddb6cffb4730138cd1591e841f4b7edb155856901cdf5f214394fa1") {
-            throw "La suma SHA-256 de NSIS no coincide."
-          }
-          Expand-Archive $nsisZip -DestinationPath "$env:RUNNER_TEMP\hcnet-nsis"
+          downloads="$RUNNER_TEMP/hcnet-downloads"
+          nsis_root="$RUNNER_TEMP/hcnet-nsis"
+          mkdir -p "$downloads" "$nsis_root"
+          curl --fail --silent --show-error --location --retry 2 \
+            https://www.python.org/ftp/python/3.13.17/python-3.13.17-embed-amd64.zip \
+            -o "$downloads/python-3.13.17-embed-amd64.zip"
+          curl --fail --silent --show-error --location --retry 2 \
+            https://sumo.dlr.de/releases/1.28.0/sumo-win64-1.28.0.zip \
+            -o "$downloads/sumo-win64-1.28.0.zip"
+          curl --fail --silent --show-error --location --retry 2 \
+            https://www.gnu.org/licenses/lgpl-3.0.txt -o "$downloads/LGPL-3.0.txt"
+          for pkg in nsis_3.11-1_amd64.deb nsis-common_3.11-1_all.deb; do
+            curl --fail --silent --show-error --location --retry 2 \
+              "https://deb.debian.org/debian/pool/main/n/nsis/$pkg" -o "$downloads/$pkg"
+            dpkg-deb -x "$downloads/$pkg" "$nsis_root"
+          done
           python -m pip install PySide6-Essentials==6.11.3 ziglang==0.15.2
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python -m pip download --dest $downloads.FullName --platform win_amd64 --implementation cp --python-version 3.13 --abi abi3 --only-binary=:all: PySide6-Essentials==6.11.3
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      - name: Construir el instalador
-        shell: pwsh
-        run: |
-          $env:Path = "C:\msys64\mingw64\bin;C:\msys64\ucrt64\bin;$env:Path"
-          Get-Command objdump -ErrorAction Stop
-          $zig = python -c "from pathlib import Path; import ziglang; print(Path(ziglang.__file__).with_name('zig.exe'))"
-          $nsis = Get-ChildItem "$env:RUNNER_TEMP\hcnet-nsis" -Filter makensis.exe -Recurse | Select-Object -First 1
-          python packaging/windows/build.py --downloads "$env:RUNNER_TEMP\hcnet-downloads" --zig "$zig" --makensis $nsis.FullName --output "$env:RUNNER_TEMP\HCNet-Setup.exe"
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m pip download --dest "$downloads" --platform win_amd64 \
+            --implementation cp --python-version 3.13 --abi abi3 --only-binary=:all: \
+            PySide6-Essentials==6.11.3
+          zig=$(python -c "from pathlib import Path; import ziglang; print(Path(ziglang.__file__).with_name('zig'))")
+          NSISDIR="$nsis_root/usr/share/nsis" python packaging/windows/build.py \
+            --downloads "$downloads" --zig "$zig" --makensis "$nsis_root/usr/bin/makensis" \
+            --output "$RUNNER_TEMP/HCNet-Setup.exe"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hcnet-installer
+          path: ${{ runner.temp }}/HCNet-Setup.exe
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  verify:
+    needs: build
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v4
+        with:
+          name: hcnet-installer
+          path: ${{ runner.temp }}
       - name: Verificar instalación, arranque y SUMO
         shell: pwsh
         run: |
