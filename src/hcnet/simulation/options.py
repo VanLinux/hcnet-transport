@@ -66,10 +66,13 @@ class SimulationOptions:
 
 
 def locate_sumo(executable: str = "") -> tuple[Path, Path] | None:
+    suffix = ".exe" if os.name == "nt" else ""
+    sumo_name = f"sumo{suffix}"
+    netconvert_name = f"netconvert{suffix}"
     home = os.environ.get("SUMO_HOME")
     package = find_spec("sumo") if not executable else None
     packaged = (
-        str(Path(package.origin).with_name("bin") / "sumo")
+        str(Path(package.origin).with_name("bin") / sumo_name)
         if package is not None and package.origin
         else ""
     )
@@ -77,16 +80,16 @@ def locate_sumo(executable: str = "") -> tuple[Path, Path] | None:
         [executable]
         if executable
         else [
-            str(Path(home) / "bin" / "sumo") if home else "",
+            str(Path(home) / "bin" / sumo_name) if home else "",
             packaged,
-            "sumo",
+            sumo_name,
         ]
     )
     for candidate in candidates:
         found = which(os.path.expanduser(candidate)) if candidate else None
-        if found and Path(found).name == "sumo":
+        if found and os.path.normcase(Path(found).name) == sumo_name:
             sumo = Path(found).absolute()
-            companion = which(str(sumo.with_name("netconvert")))
+            companion = which(str(sumo.with_name(netconvert_name)))
             if companion:
                 return sumo, Path(companion).absolute()
     return None

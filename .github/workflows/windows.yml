@@ -1,0 +1,86 @@
+name: Instalador Windows x64
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/windows.yml"
+      - "packaging/windows/**"
+      - "src/hcnet/**"
+      - "pyproject.toml"
+
+permissions:
+  contents: read
+
+jobs:
+  installer:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Obtener los componentes del instalador
+        shell: pwsh
+        run: |
+          $downloads = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\hcnet-downloads"
+          $assets = @{
+            "python-3.13.17-embed-amd64.zip" = "https://www.python.org/ftp/python/3.13.17/python-3.13.17-embed-amd64.zip"
+            "sumo-win64-1.28.0.zip" = "https://sumo.dlr.de/releases/1.28.0/sumo-win64-1.28.0.zip"
+            "LGPL-3.0.txt" = "https://www.gnu.org/licenses/lgpl-3.0.txt"
+            "nsis-3.11.zip" = "https://downloads.sourceforge.net/project/nsis/NSIS%203/3.11/nsis-3.11.zip"
+          }
+          foreach ($asset in $assets.GetEnumerator()) {
+            curl.exe --fail --silent --show-error --location --retry 2 $asset.Value -o (Join-Path $downloads.FullName $asset.Key)
+            if ($LASTEXITCODE) { throw "No se pudo descargar $($asset.Key)" }
+          }
+          $nsisZip = Join-Path $downloads.FullName "nsis-3.11.zip"
+          if ((Get-FileHash $nsisZip).Hash.ToLowerInvariant() -ne "c7d27f780ddb6cffb4730138cd1591e841f4b7edb155856901cdf5f214394fa1") {
+            throw "La suma SHA-256 de NSIS no coincide."
+          }
+          Expand-Archive $nsisZip -DestinationPath "$env:RUNNER_TEMP\hcnet-nsis"
+          python -m pip install PySide6-Essentials==6.11.3 ziglang==0.15.2
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m pip download --dest $downloads.FullName --platform win_amd64 --implementation cp --python-version 3.13 --abi abi3 --only-binary=:all: PySide6-Essentials==6.11.3
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Construir el instalador
+        shell: pwsh
+        run: |
+          $env:Path = "C:\msys64\mingw64\bin;C:\msys64\ucrt64\bin;$env:Path"
+          Get-Command objdump -ErrorAction Stop
+          $zig = python -c "from pathlib import Path; import ziglang; print(Path(ziglang.__file__).with_name('zig.exe'))"
+          $nsis = Get-ChildItem "$env:RUNNER_TEMP\hcnet-nsis" -Filter makensis.exe -Recurse | Select-Object -First 1
+          python packaging/windows/build.py --downloads "$env:RUNNER_TEMP\hcnet-downloads" --zig "$zig" --makensis $nsis.FullName --output "$env:RUNNER_TEMP\HCNet-Setup.exe"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Verificar instalación, arranque y SUMO
+        shell: pwsh
+        run: |
+          $env:SUMO_HOME = "$env:RUNNER_TEMP\sumo-inexistente"
+          $env:QT_QPA_PLATFORM = "offscreen"
+          $process = Start-Process "$env:RUNNER_TEMP\HCNet-Setup.exe" -ArgumentList "/S" -Wait -PassThru
+          if ($process.ExitCode) { throw "El instalador terminó con código $($process.ExitCode)" }
+          $root = Join-Path $env:LOCALAPPDATA "Programs\HCNet Transport"
+          $shell = New-Object -ComObject WScript.Shell
+          $shortcut = Join-Path ([Environment]::GetFolderPath("Programs")) "HCNet Transport.lnk"
+          if (!(Test-Path $shortcut)) { throw "Falta el acceso directo del menú Inicio." }
+          if ($shell.CreateShortcut($shortcut).IconLocation -notlike "*HCNet.ico*") { throw "Falta el icono del acceso directo." }
+          $process = Start-Process "$root\HCNet Transport.exe" -PassThru
+          if (!$process.WaitForExit(10000) -or $process.ExitCode) { throw "Falló el lanzador." }
+          try {
+            $children = @()
+            for ($attempt = 0; $attempt -lt 10 -and !$children; $attempt++) {
+              Start-Sleep -Seconds 1
+              $children = @(Get-Process pythonw -ErrorAction SilentlyContinue | Where-Object Path -eq "$root\runtime\pythonw.exe")
+            }
+            if (!$children) { throw "El lanzador no inició el Python incluido." }
+            & "$root\runtime\python.exe" packaging/windows/smoke.py
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          } finally {
+            Get-Process pythonw -ErrorAction SilentlyContinue | Where-Object Path -eq "$root\runtime\pythonw.exe" | Stop-Process
+          }
+          $process = Start-Process "$root\Desinstalar.exe" -ArgumentList "/S" -Wait -PassThru
+          if ($process.ExitCode -or (Test-Path "$root\HCNet Transport.exe") -or (Test-Path $shortcut)) {
+            throw "La desinstalación no eliminó el programa y su acceso directo."
+          }

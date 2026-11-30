@@ -1,0 +1,30 @@
+HCNet Transport para Windows x64
+Copyright de HCNet: Héctor Alonso Benítez García
+
+HCNet Transport
+Licencia GNU GPL v3.0. El código Python de esta compilación está en
+runtime\packages\hcnet. Las fuentes del instalador y su lanzador también se
+incluyen. Repositorio del programa:
+https://github.com/VanLinux/hcnet-transport
+
+Python 3.13.17
+Distribución embebible oficial de 64 bits. Licencia PSF en runtime\LICENSE.txt.
+https://www.python.org/downloads/release/python-31317/
+
+Qt y Qt for Python 6.11.3
+Bibliotecas enlazadas dinámicamente. Se distribuyen bajo GNU LGPL v3.
+Las DLL son reemplazables en runtime\packages\PySide6 y runtime\packages\shiboken6.
+https://code.qt.io/cgit/qt/qtbase.git/tag/?h=v6.11.3
+https://code.qt.io/cgit/pyside/pyside-setup.git/tag/?h=v6.11.3
+https://www.qt.io/licensing/open-source-lgpl-obligations
+
+Eclipse SUMO 1.28.0
+Ejecutables oficiales sumo.exe y netconvert.exe de la edición Windows x64,
+acompañados por las DLL y los datos necesarios para ejecutarlos. La carpeta
+sumo contiene los avisos de Eclipse SUMO, de sus dependencias y la licencia.
+https://sumo.dlr.de/releases/1.28.0/sumo-win64-1.28.0.zip
+https://github.com/eclipse-sumo/sumo/tree/v1_28_0
+
+Computer Modern Unicode
+Licencia SIL OFL 1.1 en runtime\packages\hcnet\resources\fonts\OFL.txt.
+https://ctan.org/pkg/cm-unicode

@@ -3,11 +3,11 @@
 import os
 import re
 import signal
+import subprocess
 from dataclasses import asdict
 from hashlib import sha256
 from pathlib import Path
 from secrets import randbelow
-from subprocess import Popen, TimeoutExpired
 from tempfile import TemporaryDirectory
 from threading import Event
 from time import monotonic
@@ -29,25 +29,19 @@ def _command(args: list[str], directory: Path, cancel: Event) -> str:
     log = directory / "engine.log"
     with (
         log.open("w+b") as stream,
-        Popen(
+        subprocess.Popen(
             args,
             cwd=directory,
             stdout=stream,
             stderr=stream,
-            start_new_session=True,
+            start_new_session=os.name != "nt",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         ) as process,
     ):
         while process.poll() is None:
             timed_out = monotonic() >= deadline
             if cancel.wait(0.1) or timed_out:
-                # Los lanzadores de los paquetes Python pueden crear otro proceso.
-                _signal_group(process.pid, signal.SIGTERM)
-                try:
-                    process.wait(2)
-                except TimeoutExpired:
-                    pass
-                _signal_group(process.pid, signal.SIGKILL)
-                process.wait()
+                _stop_process(process)
                 if cancel.is_set():
                     raise SimulationCancelled()
                 raise ValueError(f"{Path(args[0]).name} excedió el tiempo máximo de ejecución.")
@@ -58,6 +52,20 @@ def _command(args: list[str], directory: Path, cancel: Event) -> str:
     if code:
         raise ValueError(f"{Path(args[0]).name}: {output.strip()}")
     return output
+
+
+def _stop_process(process: subprocess.Popen) -> None:
+    if os.name == "nt":
+        process.kill()
+    else:
+        # En Linux, los lanzadores de los paquetes Python pueden crear otro proceso.
+        _signal_group(process.pid, signal.SIGTERM)
+        try:
+            process.wait(2)
+        except subprocess.TimeoutExpired:
+            pass
+        _signal_group(process.pid, signal.SIGKILL)
+    process.wait()
 
 
 def _signal_group(pid: int, action: int) -> None:
