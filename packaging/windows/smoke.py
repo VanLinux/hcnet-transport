@@ -3,12 +3,14 @@
 import os
 import sys
 import tempfile
+import tomllib
 from pathlib import Path
 from threading import Event, Timer
 
 from PySide6.QtGui import QFontInfo, QIcon
 from PySide6.QtWidgets import QApplication
 
+from hcnet import __version__
 from hcnet.domain.sample import demonstration_project
 from hcnet.io.project import load_project, save_project
 from hcnet.simulation.options import DEFAULT_FLEET, SimulationOptions, locate_sumo
@@ -17,6 +19,11 @@ from hcnet.ui.main_window import MainWindow
 
 
 def main() -> None:
+    source = Path(__file__).resolve().parents[2] / "pyproject.toml"
+    with source.open("rb") as manifest:
+        expected_version = tomllib.load(manifest)["project"]["version"]
+    assert __version__ == expected_version, (__version__, expected_version)
+    print(f"Versión instalada: {__version__}", flush=True)
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
     installation = Path(sys.executable).parent.parent
     os.environ["SUMO_HOME"] = str(installation / "sumo")
