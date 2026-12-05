@@ -1,0 +1,37 @@
+name: Publicar HCNet Transport 3.6.1
+on:
+  push:
+    branches: [publicacion-windows-v3.6.1]
+permissions:
+  contents: write
+  actions: read
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: VanLinux/hcnet-transport
+    steps:
+      - name: Recuperar el instalador verificado
+        run: |
+          for run in 47567068139 47567068130; do
+            test "$(gh run view "$run" --json headSha --jq .headSha)" = "b40b69d6e7726da81ccd29470ac204b5e3efdeb3"
+            test "$(gh run view "$run" --json conclusion --jq .conclusion)" = success
+          done
+          gh run download 47567068130 --name hcnet-installer
+          mv HCNet-Setup.exe HCNet_Transport_3.6.1_Windows11_x64.exe
+          sha256sum HCNet_Transport_3.6.1_Windows11_x64.exe | tee sha256.txt
+      - name: Publicar la versión y su descarga
+        run: |
+          cat > notas.md <<'EOF'
+          HCNet Transport 3.6.1 recupera los accesos con nombre vacío en proyectos .hcnet cuando el ramal de origen es inequívoco. Conserva el esquema del archivo y permite guardar las recuperaciones desde la aplicación.
+
+          Valida la coherencia de fases, movimientos y semáforos también en archivos con verdes efectivos y sin una secuencia explícita. Impide duplicar capacidad cuando dos grupos usan el mismo carril en una fase y señala dónde verificar el bloqueo de colas o la convergencia hacia los carriles de salida.
+
+          El instalador para Windows 11 x64 incluye SUMO 1.28.0 y el icono de HCNet. Se verificaron el arranque, el guardado de proyectos, la simulación, la cancelación y la desinstalación en Windows Server 2025 x64. El instalador se distribuye sin firma digital.
+
+          SHA-256 del instalador
+          EOF
+          cat sha256.txt >> notas.md
+          gh release create v3.6.1 HCNet_Transport_3.6.1_Windows11_x64.exe --target b40b69d6e7726da81ccd29470ac204b5e3efdeb3 --title 'HCNet Transport 3.6.1' --notes-file notas.md --draft
+          gh release edit v3.6.1 --draft=false
