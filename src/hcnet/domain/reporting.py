@@ -16,7 +16,7 @@ from hcnet.domain.models import (
 )
 from hcnet.domain.roundabout import ArmResult, RoundaboutArm, calculate_roundabout
 from hcnet.domain.scenarios import baseline_key, evaluate_scenario, scenario_project
-from hcnet.domain.signals import prepare_project, signal_rows, timeline
+from hcnet.domain.signals import prepare_project, shared_lanes, signal_rows, timeline
 from hcnet.domain.transit import calculate_transit_line
 from hcnet.simulation.options import POLLUTANTS, scenario_choices
 from hcnet.simulation.results import unpack
@@ -515,16 +515,22 @@ def _alternatives_latex(project: IntersectionProject, original: IntersectionResu
         controls = scenario.settings
         rows = []
         bars = []
-        for label, old, new in (
+        metrics = [
             ("Ciclo (s)", project.cycle_length_s, scenario.plan.cycle_length_s),
             ("Demora (s/veh)", original.weighted_control_delay_s_veh,
              result.weighted_control_delay_s_veh),
             ("Cola P95 máxima (m)", original.maximum_queue_95_m, result.maximum_queue_95_m),
             ("v/c crítico", original.critical_degree_of_saturation,
              result.critical_degree_of_saturation),
-            ("Capacidad sumada (veh/h)", sum(r.capacity_veh_h for r in original.lane_groups),
-             sum(r.capacity_veh_h for r in result.lane_groups)),
-        ):
+        ]
+        if shared_lanes(project.lane_groups) or shared_lanes(configured.lane_groups):
+            rows.append(r"Capacidad sumada & Carriles compartidos & -- & -- & -- \\")
+        else:
+            metrics.append(
+                ("Capacidad sumada (veh/h)", sum(r.capacity_veh_h for r in original.lane_groups),
+                 sum(r.capacity_veh_h for r in result.lane_groups))
+            )
+        for label, old, new in metrics:
             difference = new - old
             percentage = f"{difference/old:+.1%}".replace("%", r"\%") if old else "---"
             rows.append(

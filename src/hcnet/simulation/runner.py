@@ -97,12 +97,12 @@ def simulate(
     runs = []
     with TemporaryDirectory(prefix="hcnet-sumo-") as folder:
         directory = Path(folder)
+        network = write_network(project, directory)
         output = _command([sumo, "--version"], directory, cancel)
         version = output.strip().split("\n", 1)[0]
         version_number = re.search(r"(\d+)\.(\d+)\.(\d+)", version)
         if not version_number or tuple(map(int, version_number.groups())) < (1, 14, 0):
             raise ValueError("Se requiere SUMO 1.14 o posterior para las unidades del combustible.")
-        network = write_network(project, directory)
         geometry = sha256(
             (directory / "nodes.xml").read_bytes() + (directory / "edges.xml").read_bytes()
         ).hexdigest()

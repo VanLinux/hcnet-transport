@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
 
 from hcnet.domain.calibration import empirical_multiplier
 from hcnet.domain.models import IntersectionProject, LaneGroupInput, MovementInput, SignalHeadInput
+from hcnet.domain.signals import active_group, head_problems, synchronize_heads
 from hcnet.ui.calibration import CalibrationDialog
 
 
@@ -62,7 +63,7 @@ class LaneGroupDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self._source = group or LaneGroupInput(
-            volume_veh_h=0, origin_branch=origin, destination_branches=(),
+            volume_veh_h=0, origin_branch=origin, destination_branches=(), approach="",
         )
         self._legacy = group is not None and not group.movements
         self._use_demand = not self._legacy
@@ -78,6 +79,7 @@ class LaneGroupDialog(QDialog):
                 self._source.heavy_vehicles_percent,
             )
         self._cycle_length_s = cycle_length_s
+        self._has_geometry = project is not None
         self._project = project or IntersectionProject(cycle_length_s=cycle_length_s)
         self.setWindowTitle("Grupo de carriles")
         self.setModal(True)
@@ -250,7 +252,7 @@ class LaneGroupDialog(QDialog):
 
     def _set_values(self, group: LaneGroupInput) -> None:
         origin_index = self.origin.findData(group.origin_branch)
-        self.origin.setCurrentIndex(max(0, origin_index))
+        self.origin.setCurrentIndex(origin_index)
         self._refresh_route_options()
         _select_list_data(self.destinations, {
             m.destination for m in group.movements if m.enabled
@@ -360,11 +362,11 @@ class LaneGroupDialog(QDialog):
         destinations = tuple(str(value) for value in _selected_list_data(self.destinations))
         lanes = tuple(int(value) for value in _selected_list_data(self.lane_indices))
         branch = self._project.branch(origin)
-        approach = (
-            self._source.approach
-            if origin == self._source.origin_branch
-            else branch.name if branch is not None else origin
-        )
+        approach = self._source.approach
+        if branch and (
+            self._has_geometry or not approach.strip() or origin != self._source.origin_branch
+        ):
+            approach = branch.approach_label
         movement = (
             self._source.movement
             if destinations == self._source.destination_branches
@@ -421,6 +423,8 @@ class LaneGroupDialog(QDialog):
     def _accept_if_valid(self) -> None:
         problems = []
         group = self.lane_group()
+        if self.origin.currentIndex() < 0:
+            problems.append("Selecciona un ramal de origen activo.")
         try:
             empirical_multiplier(
                 group.lane_indices, group.empirical_factors, group.field_calibration,
@@ -467,7 +471,14 @@ class SignalHeadDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self._project = project
-        self._source = head or SignalHeadInput(name=f"Semáforo {len(project.signal_heads) + 1}")
+        names = {item.name for item in project.signal_heads}
+        number = next(i for i in range(1, len(names) + 2) if f"Semáforo {i}" not in names)
+        first_group = next((g for g in project.lane_groups if active_group(g)), None)
+        self._source = head or SignalHeadInput(
+            name=f"Semáforo {number}",
+            branch_code=first_group.origin_branch if first_group else "A",
+            signal_phase=first_group.signal_phase if first_group else 1,
+        )
         self.setWindowTitle("Configuración del semáforo")
         available = self.screen().availableGeometry()
         self.resize(min(560, available.width() - 24), min(520, available.height() - 50))
@@ -494,7 +505,9 @@ class SignalHeadDialog(QDialog):
         self.signal_type = QComboBox()
         self.signal_type.addItems(self.SIGNAL_TYPES)
         self.phase = QSpinBox()
-        self.phase.setRange(1, 16)
+        self.phase.setRange(1, max(
+            [16, self._source.signal_phase] + [g.signal_phase for g in project.lane_groups]
+        ))
         form.addRow("Nombre:", self.name)
         form.addRow("Grupo de control:", self.control_group)
         form.addRow("Ubicación (ramal):", self.branch)
@@ -523,10 +536,21 @@ class SignalHeadDialog(QDialog):
 
         self.name.setText(self._source.name)
         self.control_group.setText(self._source.control_group)
-        self.branch.setCurrentIndex(max(0, self.branch.findData(self._source.branch_code)))
+        self.branch.setCurrentIndex(self.branch.findData(self._source.branch_code))
+        self.branch.currentIndexChanged.connect(self._filter_movements)
+        self.phase.valueChanged.connect(self._filter_movements)
+        self.signal_type.currentIndexChanged.connect(self._filter_movements)
+        self.movements.itemSelectionChanged.connect(self._filter_movements)
         self.signal_type.setCurrentText(self._source.signal_type)
         self.phase.setValue(self._source.signal_phase)
+        known = {g.identifier for g in project.lane_groups}
+        missing = set(self._source.controlled_group_ids) - known
+        for identifier in sorted(missing):
+            item = QListWidgetItem(f"Movimiento eliminado ({identifier}). Desmarca para retirarlo.")
+            item.setData(Qt.ItemDataRole.UserRole, identifier)
+            self.movements.addItem(item)
         _select_list_data(self.movements, set(self._source.controlled_group_ids))
+        self._filter_movements()
 
     def signal_head(self) -> SignalHeadInput:
         return replace(
@@ -539,16 +563,53 @@ class SignalHeadDialog(QDialog):
             controlled_group_ids=tuple(str(value) for value in _selected_list_data(self.movements)),
         )
 
+    def _filter_movements(self, *_args) -> None:
+        groups = {group.identifier: group for group in self._project.lane_groups}
+        for row in range(self.movements.count()):
+            item = self.movements.item(row)
+            group = groups.get(item.data(Qt.ItemDataRole.UserRole))
+            valid = (
+                group is not None and active_group(group)
+                and group.signal_phase == self.phase.value()
+            )
+            if valid and self.signal_type.currentIndex() in (0, 1):
+                valid = group.origin_branch == self.branch.currentData()
+            flags = item.flags()
+            if valid or item.isSelected():
+                item.setFlags(flags | Qt.ItemFlag.ItemIsEnabled)
+            else:
+                item.setFlags(flags & ~Qt.ItemFlag.ItemIsEnabled)
+
     def _accept_if_valid(self) -> None:
-        problems = []
-        if not self.name.text().strip():
-            problems.append("Escribe un nombre para el semáforo.")
-        if not _selected_list_data(self.movements):
+        head = self.signal_head()
+        problems = head_problems(self._project, head)
+        if not head.controlled_group_ids:
             problems.append("Selecciona al menos un movimiento controlado.")
         if problems:
-            QMessageBox.warning(self, "Datos incompletos", "\n".join(problems))
+            QMessageBox.warning(self, "Revisa el semáforo", "\n".join(problems))
             return
         self.accept()
+
+
+def confirm_head_changes(parent, project, groups):
+    try:
+        heads = synchronize_heads(project, groups)
+    except ValueError as exc:
+        QMessageBox.warning(parent, "Revisa la semaforización", str(exc))
+        return None
+    changes = [
+        f"{new.name}: fase {old.signal_phase} → {new.signal_phase}"
+        for old, new in zip(project.signal_heads, heads, strict=True)
+        if old.signal_phase != new.signal_phase
+    ]
+    if changes and QMessageBox.question(
+        parent, "Actualizar fases de los semáforos",
+        "La edición cambia la fase de estas cabezas. ¿Aplicar el cambio?\n\n" + "\n".join(changes),
+        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        QMessageBox.StandardButton.No,
+    ) != QMessageBox.StandardButton.Yes:
+        return None
+    return heads
 
 
 def _selected_list_data(widget: QListWidget) -> list[object]:

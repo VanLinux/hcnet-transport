@@ -15,7 +15,9 @@ from hcnet.domain.signals import prepare_project
 from hcnet.domain.transit_reporting import report as transit_engineering_report
 
 
-def load_project(path: str | Path) -> IntersectionProject:
+def load_project(
+    path: str | Path, *, recovered_accesses: list[str] | None = None,
+) -> IntersectionProject:
     source = Path(path)
     try:
         payload = json.loads(source.read_text(encoding="utf-8"))
@@ -25,7 +27,7 @@ def load_project(path: str | Path) -> IntersectionProject:
         ) from exc
     if not isinstance(payload, dict):
         raise ValueError("La raíz del archivo debe ser un objeto JSON.")
-    return IntersectionProject.from_dict(payload)
+    return IntersectionProject.from_dict(payload, recovered_accesses=recovered_accesses)
 
 
 def save_project(project: IntersectionProject, path: str | Path) -> Path:

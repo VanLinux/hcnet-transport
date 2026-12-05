@@ -11,9 +11,9 @@ from xml.etree import ElementTree as ET
 from hcnet.domain.calculations import calculate_intersection
 from hcnet.domain.models import IntersectionProject, MovementInput, SignalOptimizationResult
 from hcnet.domain.signals import (
-    compatible_assignment,
-    incompatible_groups,
+    phase_diagnostics,
     prepare_project,
+    receiving_lane,
     timeline,
 )
 from hcnet.simulation.options import FleetType, SimulationOptions
@@ -40,11 +40,17 @@ def write_xml(path: Path, root: ET.Element) -> None:
     ET.ElementTree(root).write(path, encoding="utf-8", xml_declaration=True)
 
 
-def write_network(project: IntersectionProject, directory: Path) -> Network:
+def simulation_program(project: IntersectionProject) -> tuple[
+    IntersectionProject, SignalOptimizationResult,
+]:
     calculate_intersection(project)
     project = prepare_project(project)
-    if not compatible_assignment(project.lane_groups, incompatible_groups(project)):
-        raise ValueError("Hay movimientos protegidos incompatibles en la misma fase.")
+    conflicts = [
+        message for severity, message in phase_diagnostics(project, modeled_receiving=True)
+        if severity == "error"
+    ]
+    if conflicts:
+        raise ValueError("\n".join(conflicts))
     program = timeline(project)
     if program is None or not isclose(
         program.phases[-1].end_s, program.cycle_length_s, abs_tol=0.01
@@ -56,6 +62,11 @@ def write_network(project: IntersectionProject, directory: Path) -> Network:
         p.phase_number for p in program.phases
     }:
         raise ValueError("Hay movimientos sin una fase válida.")
+    return project, program
+
+
+def write_network(project: IntersectionProject, directory: Path) -> Network:
+    project, program = simulation_program(project)
     branches = project.active_branches
     if any(
         abs((a.azimuth - b.azimuth + 180) % 360 - 180) < 10 for a, b in combinations(branches, 2)
@@ -163,7 +174,7 @@ def write_network(project: IntersectionProject, directory: Path) -> Network:
                             "from": route.origin,
                             "to": route.destination,
                             "fromLane": str(lane - 1),
-                            "toLane": str(min(lane, outbound[move.destination]) - 1),
+                            "toLane": str(receiving_lane(lane, outbound[move.destination]) - 1),
                         },
                     )
     for name, root in (("nodes", nodes), ("edges", edges), ("turns", turns)):

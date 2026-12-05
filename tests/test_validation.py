@@ -63,7 +63,7 @@ def test_three_leg_geometry_accepts_only_active_destinations() -> None:
     )
 
 
-def test_overlapping_lane_groups_generate_capacity_warning() -> None:
+def test_overlapping_lane_groups_in_same_phase_are_blocked() -> None:
     first = LaneGroupInput(identifier="first", lane_indices=(1,))
     second = LaneGroupInput(
         identifier="second",
@@ -73,6 +73,6 @@ def test_overlapping_lane_groups_generate_capacity_warning() -> None:
     project = IntersectionProject(lane_groups=[first, second])
 
     assert any(
-        issue.field == "lane_groups" and "duplicar capacidad" in issue.message
+        issue.severity == "error" and "duplicar capacidad" in issue.message
         for issue in validate_project(project)
     )

@@ -518,6 +518,54 @@ def test_roundabout_constructor_modes_and_persistence(app, tmp_path):
     assert module.mode.currentIndex()==module.CONVERT
     assert module.records["comparison"]["metrics"]["Alternativa preliminar"] is None
     assert window.workspaces.currentWidget() is window.roundabout_workspace
-    assert "3.6.0" in window.windowTitle()
+    assert __version__ in window.windowTitle()
     window.dirty=False
     window.close()
+
+
+@pytest.mark.parametrize("code, label", [
+    ("A", "Norte"), ("B", "Oriente"), ("C", "Sur"), ("D", "Poniente"),
+])
+def test_lane_editor_uses_unnamed_branch_geometry(app, code, label):
+    from hcnet.domain.models import IntersectionProject
+
+    project = IntersectionProject()
+    for branch in project.branches:
+        branch.name = "  "
+    new_dialog = LaneGroupDialog(origin=code, project=project)
+    assert new_dialog.lane_group().approach == label
+    old = LaneGroupInput(origin_branch=code, approach="  ")
+    dialog = LaneGroupDialog(old, project=project)
+    assert dialog.lane_group().approach == label
+    target = "B" if code != "B" else "A"
+    dialog.origin.setCurrentIndex(dialog.origin.findData(target))
+    assert dialog.lane_group().approach == project.branch(target).position
+    new_dialog.close()
+    dialog.close()
+
+
+def test_new_signal_rejects_incompatible_phase_and_preserves_selected_ids(app, monkeypatch):
+    from PySide6.QtWidgets import QDialog, QMessageBox
+
+    from hcnet.domain.sample import demonstration_project
+    from hcnet.ui.dialogs import SignalHeadDialog
+
+    project = demonstration_project()
+    project.signal_heads = project.signal_heads[:7]
+    for i, head in enumerate(project.signal_heads, 1):
+        head.name = f"Semáforo {i}"
+    group = project.lane_groups[0]
+    messages = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: messages.append(args[2]))
+    dialog = SignalHeadDialog(project)
+    dialog.movements.item(0).setSelected(True)
+    dialog.phase.setValue(group.signal_phase + 1)
+    dialog._accept_if_valid()
+    assert dialog.name.text() == "Semáforo 8"
+    assert dialog.result() == QDialog.DialogCode.Rejected
+    assert "no coincide" in messages[-1]
+    assert dialog.signal_head().controlled_group_ids == (group.identifier,)
+    assert len(project.signal_heads) == 7
+    dialog.phase.setValue(group.signal_phase)
+    dialog._accept_if_valid()
+    assert dialog.result() == QDialog.DialogCode.Accepted

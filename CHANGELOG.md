@@ -2,6 +2,21 @@
 
 Todos los cambios relevantes de HCNet Transport se documentan en este archivo.
 
+## 3.6.1 · 2026-12-05
+
+- Recupera accesos vacíos en proyectos `.hcnet` cuando el ramal de origen es inequívoco.
+  Conserva las referencias, los aforos y el esquema de archivo. La recuperación se guarda
+  al solicitar el guardado del proyecto.
+- Valida las referencias de semáforos y pide confirmar los cambios de fase de sus cabezas.
+  Comprueba conflictos también en proyectos con verdes efectivos y sin secuencia explícita.
+- Bloquea la capacidad duplicada en un carril que se declaró en dos grupos de la misma fase.
+  En fases diferentes, advierte sobre la interacción de colas y omite la capacidad sumada.
+- Identifica convergencias de recepción indeterminada para revisión de campo. SUMO comprueba
+  el solapamiento con los carriles asignados en la red generada.
+- Conserva la evaluación por verde efectivo de los proyectos legados. La optimización y SUMO
+  requieren intervalos de un ciclo completo. En programas explícitos el cálculo conserva
+  la aproximación existente de usar el verde capturado de la fase como verde efectivo.
+
 ## 3.6.0
 
 - Constructor interactivo de rotondas con hasta ocho ramales, carriles independientes, edición de azimut y una sola demanda OD.

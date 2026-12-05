@@ -15,7 +15,7 @@ from hcnet.domain.roundabout_engineering import (
     network,
     safety,
 )
-from hcnet.domain.signals import prepare_project
+from hcnet.domain.signals import prepare_project, shared_lanes
 
 
 def calibrate(rows, model):
@@ -217,11 +217,14 @@ def intersection_metrics(project):
     labels = {g.identifier: g.origin_branch for g in project.lane_groups}
     for lane in result.lane_groups:
         arms[labels[lane.identifier]].append(lane.queue_95_m)
-    capacity = sum(r.capacity_veh_h for r in result.lane_groups)
+    capacity = (
+        None if shared_lanes(project.lane_groups)
+        else sum(r.capacity_veh_h for r in result.lane_groups)
+    )
     return {
         "demand": rate,
         "capacity": capacity,
-        "reserve": capacity - rate,
+        "reserve": capacity - rate if capacity is not None else None,
         "x": result.critical_degree_of_saturation,
         "delay": delay,
         "delay_rate": rate * delay / 3600,

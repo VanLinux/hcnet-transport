@@ -128,6 +128,10 @@ class BranchInput:
     def label(self) -> str:
         return f"{self.code} · {self.name}" if self.name else self.code
 
+    @property
+    def approach_label(self) -> str:
+        return self.name.strip() or self.position.strip() or self.code
+
 
 def default_branches() -> list[BranchInput]:
     return [
@@ -189,7 +193,8 @@ class IntersectionProject:
         return self.branches[: self.branch_count]
 
     def branch(self, code: str) -> BranchInput | None:
-        return next((branch for branch in self.active_branches if branch.code == code), None)
+        matches = [branch for branch in self.active_branches if branch.code == code]
+        return matches[0] if len(matches) == 1 else None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -200,7 +205,9 @@ class IntersectionProject:
         }
 
     @classmethod
-    def from_dict(cls, payload: dict[str, Any]) -> IntersectionProject:
+    def from_dict(
+        cls, payload: dict[str, Any], *, recovered_accesses: list[str] | None = None,
+    ) -> IntersectionProject:
         schema_version = payload.get("schema_version", SCHEMA_VERSION)
         try:
             schema_version = int(schema_version)
@@ -280,12 +287,16 @@ class IntersectionProject:
             if key in clean_project and not isinstance(clean_project[key], dict):
                 raise ValueError(f"{key}: se esperaba un objeto.")
         branches = _parse_branches(raw_branches)
+        branch_count = int(clean_project.get("branch_count", 4))
+        active = branches[:branch_count]
         allowed_group = set(LaneGroupInput.__dataclass_fields__)
         groups = []
         for raw_group in raw_groups:
             if not isinstance(raw_group, dict):
                 raise ValueError("Cada grupo de carriles debe ser un objeto.")
             clean_group = {key: value for key, value in raw_group.items() if key in allowed_group}
+            if clean_group.get("approach") is None:
+                clean_group["approach"] = ""
             _convert_values(
                 clean_group,
                 strings=("identifier", "origin_branch", "approach", "movement", "notes"),
@@ -314,9 +325,12 @@ class IntersectionProject:
                 ),
             )
             lanes = int(clean_group.get("lanes", 1))
-            origin = clean_group.get("origin_branch") or _legacy_origin(
-                str(clean_group.get("approach", "")), branches
-            )
+            origin = clean_group.get("origin_branch", "").strip()
+            if "origin_branch" not in clean_group:
+                origin = _legacy_origin(clean_group["approach"], active)
+                if not clean_group["approach"].strip() and raw_branches is None:
+                    # Los archivos anteriores a la geometría tenían Norte como valor implícito.
+                    origin = "A"
             clean_group["origin_branch"] = origin
             if "destination_branches" in clean_group:
                 clean_group["destination_branches"] = tuple(
@@ -343,16 +357,26 @@ class IntersectionProject:
             field_calibration = clean_group.get("field_calibration")
             if field_calibration is not None:
                 clean_group["field_calibration"] = FieldCalibration(**field_calibration)
-            groups.append(LaneGroupInput(**clean_group))
+            group = LaneGroupInput(**clean_group)
+            branch = [item for item in active if item.code == origin]
+            if not group.approach.strip() and len(branch) == 1:
+                group.approach = branch[0].approach_label
+                if recovered_accesses is not None:
+                    recovered_accesses.append(group.label)
+            groups.append(group)
 
         heads = _parse_signal_heads(raw_heads)
         public_transport = (
             TransitLineInput.empty() if raw_public_transport is None
             else TransitLineInput.from_dict(raw_public_transport)
         )
-        branch_count = int(clean_project.get("branch_count", 4))
+        if len(branches) >= branch_count:
+            branches.extend(
+                fallback for fallback in default_branches()
+                if all(item.code != fallback.code for item in branches)
+            )
         return cls(
-            branches=branches,
+            branches=branches[:4],
             lane_groups=groups,
             signal_heads=heads,
             public_transport=public_transport,
@@ -383,11 +407,7 @@ def _parse_branches(raw: list[dict[str, Any]] | None) -> list[BranchInput]:
         if clean.get("azimuth_deg") is not None:
             clean["azimuth_deg"] = float(clean["azimuth_deg"])
         branches.append(BranchInput(**clean))
-    defaults = default_branches()
-    for fallback in defaults:
-        if not any(item.code == fallback.code for item in branches):
-            branches.append(fallback)
-    return sorted(branches, key=lambda item: item.code)[:4]
+    return branches
 
 
 def _parse_signal_heads(raw: list[dict[str, Any]]) -> list[SignalHeadInput]:
@@ -411,11 +431,18 @@ def _parse_signal_heads(raw: list[dict[str, Any]]) -> list[SignalHeadInput]:
 
 
 def _legacy_origin(approach: str, branches: list[BranchInput]) -> str:
-    normalized = approach.strip().lower()
-    for branch in branches:
-        if normalized in {branch.code.lower(), branch.name.lower(), branch.position.lower()}:
-            return branch.code
-    return "A"
+    normalized = approach.strip().casefold()
+    if not normalized:
+        return ""
+    for names in ((b.code for b in branches), (b.name for b in branches),
+                  (b.position for b in branches)):
+        matches = [
+            branch.code for branch, name in zip(branches, names, strict=True)
+            if name.strip().casefold() == normalized
+        ]
+        if matches:
+            return matches[0] if len(matches) == 1 else ""
+    return ""
 
 
 def _legacy_destinations(origin: str, movement: str, codes: list[str]) -> tuple[str, ...]:

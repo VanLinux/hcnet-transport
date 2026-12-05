@@ -32,7 +32,7 @@ from hcnet.domain.calculations import calculate_intersection
 from hcnet.domain.emissions import IDLE_POLLUTANTS, emission_difference, estimate_idle
 from hcnet.domain.models import IntersectionProject
 from hcnet.domain.scenarios import baseline_snapshot
-from hcnet.domain.signals import prepare_project, timeline
+from hcnet.simulation.network import simulation_program
 from hcnet.simulation.options import (
     DEFAULT_FLEET,
     POLLUTANTS,
@@ -404,17 +404,17 @@ class IntersectionStudies(QDialog):
         self.settings.setValue("sumo_executable", self.executable.text().strip())
         found = locate_sumo(self.executable.text().strip())
         _, _, scenario = self.choices[self.scenario.currentIndex()]
+        problem = ""
         try:
-            calculate_intersection(scenario)
-            ready = timeline(prepare_project(scenario)) is not None
-        except ValueError:
-            ready = False
-        self.run_button.setEnabled(bool(found) and ready)
+            simulation_program(scenario)
+        except ValueError as exc:
+            problem = str(exc)
+        self.run_button.setEnabled(bool(found) and not problem)
         if found:
             message = (
                 f"Motor SUMO disponible · {found[0]}"
-                if ready
-                else ("Completa y evalúa la intersección para ejecutar SUMO.")
+                if not problem
+                else problem
             )
         else:
             message = (

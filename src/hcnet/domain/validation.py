@@ -8,6 +8,7 @@ from typing import Literal
 
 from hcnet.domain.calibration import empirical_multiplier
 from hcnet.domain.models import IntersectionProject, LaneGroupInput
+from hcnet.domain.signals import active_group, head_problems, phase_diagnostics
 
 Severity = Literal["error", "warning"]
 
@@ -143,70 +144,28 @@ def validate_project(project: IntersectionProject) -> list[ValidationIssue]:
     for index, group in enumerate(project.lane_groups):
         issues.extend(_validate_lane_group(group, project, index))
 
-    lane_usage: dict[tuple[str, int], list[str]] = {}
-    for group in project.lane_groups:
-        for lane in group.lane_indices:
-            lane_usage.setdefault((group.origin_branch, lane), []).append(group.label)
-    for (branch_code, lane), labels in lane_usage.items():
-        if len(labels) > 1:
-            issues.append(
-                ValidationIssue(
-                    "warning",
-                    "lane_groups",
-                    f"Ramal {branch_code}, carril {lane}: aparece en varios grupos "
-                    f"({'; '.join(labels)}). Agrupa los destinos que comparten carril "
-                    "para evitar duplicar capacidad.",
-                )
-            )
-
-    group_ids = {group.identifier for group in project.lane_groups}
-    groups_by_id = {group.identifier: group for group in project.lane_groups}
+    issues.extend(
+        ValidationIssue(severity, "lane_groups", message)
+        for severity, message in phase_diagnostics(project)
+    )
+    for inputs, label, field in (
+        (project.lane_groups, "grupos de carriles", "lane_groups"),
+        (project.signal_heads, "semáforos", "signal_heads"),
+    ):
+        ids = [item.identifier for item in inputs]
+        if len(set(ids)) != len(ids) or any(not identifier.strip() for identifier in ids):
+            issues.append(ValidationIssue(
+                "error", field, f"Los identificadores de {label} deben ser únicos y no vacíos.",
+            ))
     for head in project.signal_heads:
-        if not head.name.strip():
-            issues.append(
-                ValidationIssue("error", "signal_heads", "Cada semáforo debe tener nombre.")
-            )
-        if head.branch_code not in active_codes:
-            issues.append(
-                ValidationIssue(
-                    "error",
-                    "signal_heads",
-                    f"{head.name}: el ramal {head.branch_code} no está activo.",
-                )
-            )
-        if head.signal_phase < 1:
-            issues.append(
-                ValidationIssue("error", "signal_heads", f"{head.name}: la fase debe ser positiva.")
-            )
-        unknown = set(head.controlled_group_ids) - group_ids
-        if unknown:
-            issues.append(
-                ValidationIssue(
-                    "error",
-                    "signal_heads",
-                    f"{head.name}: contiene movimientos que ya no existen.",
-                )
-            )
+        issues.extend(
+            ValidationIssue("error", "signal_heads", f"{head.name}. {problem}")
+            for problem in head_problems(project, head)
+        )
         if not head.controlled_group_ids:
-            issues.append(
-                ValidationIssue(
-                    "warning", "signal_heads", f"{head.name}: no tiene movimientos asignados."
-                )
-            )
-        wrong_phase = [
-            groups_by_id[identifier].label
-            for identifier in head.controlled_group_ids
-            if identifier in groups_by_id
-            and groups_by_id[identifier].signal_phase != head.signal_phase
-        ]
-        if wrong_phase:
-            issues.append(
-                ValidationIssue(
-                    "error",
-                    "signal_heads",
-                    f"{head.name}: la fase no coincide con {', '.join(wrong_phase)}.",
-                )
-            )
+            issues.append(ValidationIssue(
+                "warning", "signal_heads", f"{head.name}: no tiene movimientos asignados.",
+            ))
 
     if not project.signal_heads:
         issues.append(
@@ -215,7 +174,7 @@ def validate_project(project: IntersectionProject) -> list[ValidationIssue]:
             )
         )
     else:
-        movement_phases = {group.signal_phase for group in project.lane_groups}
+        movement_phases = {g.signal_phase for g in project.lane_groups if active_group(g)}
         head_phases = {head.signal_phase for head in project.signal_heads}
         missing_phases = movement_phases - head_phases
         if missing_phases:
@@ -278,8 +237,6 @@ def _validate_lane_group(
     if non_finite:
         return issues
 
-    if not group.approach.strip():
-        error("approach", "el acceso no puede estar vacío.")
     if not group.movement.strip():
         error("movement", "el movimiento no puede estar vacío.")
     if group.volume_veh_h < 0:

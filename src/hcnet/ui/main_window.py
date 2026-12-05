@@ -80,7 +80,7 @@ from hcnet.io.project import (
     save_project,
 )
 from hcnet.ui.charts import IntersectionSketch, SaturationChart, SignalTimingDiagram
-from hcnet.ui.dialogs import LaneGroupDialog, SignalHeadDialog
+from hcnet.ui.dialogs import LaneGroupDialog, SignalHeadDialog, confirm_head_changes
 from hcnet.ui.roundabout_engineering import RoundaboutEngineering
 from hcnet.ui.roundabout_tab import RoundaboutTab
 from hcnet.ui.signal_workspace import OptimizationDialog, PhaseEditor, ScenarioPanel
@@ -631,6 +631,7 @@ class MainWindow(QMainWindow):
 
     def _populate_geometry_table(self) -> None:
         self.geometry_table.blockSignals(True)
+        self.geometry_table.clearContents()
         positions = ("Norte", "Oriente", "Sur", "Poniente")
         for row, branch in enumerate(self.project.branches[:4]):
             code_item = QTableWidgetItem(branch.code)
@@ -670,7 +671,12 @@ class MainWindow(QMainWindow):
         if self._loading:
             return
         self._update_geometry_visibility()
+        old_labels = {branch.code: branch.approach_label for branch in self.project.branches}
         self._update_project_geometry_from_ui()
+        for group in self.project.lane_groups:
+            branch = self.project.branch(group.origin_branch)
+            if branch and old_labels.get(branch.code) != branch.approach_label:
+                group.approach = branch.approach_label
         self._refresh_input_table()
         self._refresh_signal_table()
         self._mark_dirty()
@@ -698,8 +704,7 @@ class MainWindow(QMainWindow):
                     azimuth_deg=angle.value(),
                 )
             )
-        if len(branches) == 4:
-            self.project.branches = branches
+        self.project.branches = branches
         self.project.branch_count = int(self.branch_count_combo.currentData() or 4)
 
     def _build_groups_tab(self) -> QWidget:
@@ -1324,9 +1329,15 @@ class MainWindow(QMainWindow):
             parent=self,
         )
         if dialog.exec() == QDialog.DialogCode.Accepted:
-            self.project.lane_groups[index] = dialog.lane_group()
-            self._refresh_input_table(index)
-            self._mark_dirty()
+            groups = list(self.project.lane_groups)
+            groups[index] = dialog.lane_group()
+            heads = confirm_head_changes(self, self.project, groups)
+            if heads is not None:
+                self.project.lane_groups = groups
+                self.project.signal_heads = heads
+                self._refresh_input_table(index)
+                self._refresh_signal_table()
+                self._mark_dirty()
 
     def duplicate_selected_group(self) -> None:
         index = self.selected_group_index()
@@ -1502,6 +1513,8 @@ class MainWindow(QMainWindow):
     def _refresh_program(self) -> None:
         project = self._project_from_ui()
         self.phase_editor.refresh(project)
+        self.sketch.set_project(project)
+        self.live_sketch.set_project(project)
         self._reset_cycle()
         try:
             prepared = prepare_project(project)
@@ -1511,8 +1524,8 @@ class MainWindow(QMainWindow):
             self.optimization_summary.setText(str(exc))
         else:
             self.optimization_summary.setText(
-                "Condiciones actuales"
-                if self.displayed_timeline else "Define los intervalos de un ciclo completo."
+                self.displayed_timeline.method if self.displayed_timeline
+                else "Sin secuencia completa. Captura los intervalos mostrados para simular."
             )
         self.play_button.setEnabled(self.displayed_timeline is not None)
         self.timing_diagram.set_data(project, self.displayed_timeline)
@@ -1819,8 +1832,9 @@ class MainWindow(QMainWindow):
         )
         if not filename:
             return
+        recovered_accesses = []
         try:
-            project = load_project(filename)
+            project = load_project(filename, recovered_accesses=recovered_accesses)
         except (OSError, ValueError, TypeError, OverflowError) as exc:
             QMessageBox.critical(self, "No se pudo abrir", str(exc))
             return
@@ -1836,7 +1850,13 @@ class MainWindow(QMainWindow):
             self._show_optimization(project.signal_optimization)
         elif project.scenarios:
             self.last_optimization = project.scenarios[-1].plan
-        self.statusBar().showMessage(f"Proyecto abierto: {filename}", 5000)
+        if recovered_accesses:
+            self.statusBar().showMessage(
+                f"Proyecto abierto. Se recuperaron {len(recovered_accesses)} accesos "
+                "a partir de la geometría. Guarda el proyecto para conservarlos.", 12000,
+            )
+        else:
+            self.statusBar().showMessage(f"Proyecto abierto: {filename}", 5000)
 
     def save(self) -> bool:
         if self.current_path is None or self.current_path.suffix.lower() != ".hcnet":

@@ -131,6 +131,8 @@ def test_intersection_delay_is_weighted_by_adjusted_demand() -> None:
     second = replace_group(
         first,
         identifier="second",
+        origin_branch="C",
+        destination_branches=("A",),
         approach="Sur",
         volume_veh_h=300,
         effective_green_s=60,

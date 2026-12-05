@@ -42,8 +42,9 @@ from hcnet.domain.scenarios import (
     evaluate_scenario,
     scenario_project,
 )
-from hcnet.domain.signals import timeline
+from hcnet.domain.signals import prepare_project, shared_lanes, timeline
 from hcnet.ui.charts import IntersectionSketch, SignalTimingDiagram
+from hcnet.ui.dialogs import confirm_head_changes
 
 
 def _scroll(page: QWidget) -> QScrollArea:
@@ -114,6 +115,18 @@ class PhaseEditor(QWidget):
                 "Los verdes existentes no describen un ciclo completo. Captura las fases.",
             )
             return
+        proposal = "\n".join(
+            f"Fase {p.phase_number}. Verde {p.green_s:g} s, amarillo {p.yellow_s:g} s "
+            f"y todo rojo {p.all_red_s:g} s."
+            for p in plan.phases
+        )
+        if QMessageBox.question(
+            self, "Revisar la secuencia inferida",
+            proposal + "\n\n¿Coincide con la secuencia y los tiempos observados?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        ) != QMessageBox.StandardButton.Yes:
+            return
         self.project.phases[:] = [
             PhaseInput(p.phase_number, p.green_s, p.yellow_s, p.all_red_s) for p in plan.phases
         ]
@@ -168,21 +181,23 @@ class PhaseEditor(QWidget):
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         new_phase = PhaseInput(phase.number, *(field.value() for field in fields))
+        phases = list(project.phases)
         if index is None:
-            project.phases.append(new_phase)
+            phases.append(new_phase)
         else:
-            project.phases[index] = new_phase
-        assignments = {}
-        for row, group in enumerate(project.lane_groups):
-            if selection.item(row).isSelected():
-                group.signal_phase = phase.number
-            elif group.signal_phase == phase.number:
-                group.signal_phase = 0
-            assignments[group.identifier] = group.signal_phase
-        for i, head in enumerate(project.signal_heads):
-            mapped = {assignments[g] for g in head.controlled_group_ids if g in assignments}
-            if len(mapped) == 1 and 0 not in mapped:
-                project.signal_heads[i] = replace(head, signal_phase=mapped.pop())
+            phases[index] = new_phase
+        groups = [
+            replace(group, signal_phase=phase.number) if selection.item(row).isSelected()
+            else replace(group, signal_phase=0) if group.signal_phase == phase.number
+            else group
+            for row, group in enumerate(project.lane_groups)
+        ]
+        heads = confirm_head_changes(self, replace(project, phases=phases), groups)
+        if heads is None:
+            return
+        project.phases[:] = phases
+        project.lane_groups[:] = groups
+        project.signal_heads[:] = heads
         self.changed.emit()
 
     def _move(self, index: int, offset: int) -> None:
@@ -193,6 +208,16 @@ class PhaseEditor(QWidget):
             self.changed.emit()
 
     def _remove(self, index: int) -> None:
+        phase = self.project.phases[index].number
+        if len(self.project.phases) > 1 and any(
+            item.signal_phase == phase
+            for item in [*self.project.lane_groups, *self.project.signal_heads]
+        ):
+            QMessageBox.warning(
+                self, "Fase en uso",
+                f"Reasigna los movimientos y semáforos de la fase {phase} antes de eliminarla.",
+            )
+            return
         del self.project.phases[index]
         self.changed.emit()
 
@@ -362,26 +387,32 @@ class ScenarioPanel(QScrollArea):
         if len(keys) > 1:
             self.status.setText("Selecciona alternativas con el mismo escenario original.")
             return
-        if selection and keys != {self.key}:
-            archived = IntersectionProject.from_dict(selection[0][1].baseline)
-            original = calculate_intersection(archived)
-            datasets = [("Original archivado", archived, original, timeline(archived))]
-            self.status.setText("Comparación con el escenario original archivado.")
-        elif self.baseline is not None:
-            datasets = [("Actual", self.project, self.baseline, timeline(self.project))]
-            self.status.setText("Selecciona una o varias alternativas para comparar.")
-        else:
-            self.status.setText("Calcula la situación actual o selecciona un escenario histórico.")
-            return
-        for index, scenario in selection:
-            datasets.append(
-                (
-                    f"{index + 1}. {scenario.name}",
-                    scenario_project(scenario),
-                    evaluate_scenario(scenario),
-                    scenario.plan,
+        try:
+            if selection and keys != {self.key}:
+                archived = IntersectionProject.from_dict(selection[0][1].baseline)
+                original = calculate_intersection(archived)
+                datasets = [("Original archivado", archived, original, timeline(archived))]
+                self.status.setText("Comparación con el escenario original archivado.")
+            elif self.baseline is not None:
+                datasets = [("Actual", self.project, self.baseline, timeline(self.project))]
+                self.status.setText("Selecciona una o varias alternativas para comparar.")
+            else:
+                self.status.setText(
+                    "Calcula la situación actual o selecciona un escenario histórico."
                 )
-            )
+                return
+            for index, scenario in selection:
+                datasets.append(
+                    (
+                        f"{index + 1}. {scenario.name}",
+                        scenario_project(scenario),
+                        evaluate_scenario(scenario),
+                        scenario.plan,
+                    )
+                )
+        except ValueError as exc:
+            self.status.setText(f"Revisa el programa del escenario. {exc}")
+            return
         symbols = ["Indicador", datasets[0][0]]
         for label, *_ in datasets[1:]:
             symbols.extend([label, "Δ abs. / %"])
@@ -438,21 +469,24 @@ class ScenarioPanel(QScrollArea):
         project: IntersectionProject,
         result: IntersectionResult,
         level: int,
-    ) -> dict[str, float | str]:
+    ) -> dict[str, float | str | None]:
+        prepared = prepare_project(project)
+        shared = shared_lanes(prepared.lane_groups)
         if level == 0:
             return {
                 "Demora (s/veh)": result.weighted_control_delay_s_veh,
                 "LOS": result.level_of_service,
                 "v/c crítico": result.critical_degree_of_saturation,
                 "Cola P95 máxima (m)": result.maximum_queue_95_m,
-                "Capacidad sumada (veh/h)": sum(r.capacity_veh_h for r in result.lane_groups),
+                "Capacidad sumada (veh/h)": (
+                    "Carriles compartidos" if shared else
+                    sum(r.capacity_veh_h for r in result.lane_groups)
+                ),
                 "Ciclo (s)": project.cycle_length_s,
             }
-        from hcnet.domain.signals import prepare_project
-
-        groups = {g.identifier: g for g in prepare_project(project).lane_groups}
+        groups = {g.identifier: g for g in prepared.lane_groups}
         access = defaultdict(list)
-        values: dict[str, float | str] = {}
+        values: dict[str, float | str | None] = {}
         for row in result.lane_groups:
             group = groups[row.identifier]
             access[group.origin_branch].append(row)
@@ -484,5 +518,8 @@ class ScenarioPanel(QScrollArea):
                 )
                 values[f"{branch} · v/c crítico"] = max(r.degree_of_saturation for r in rows)
                 values[f"{branch} · cola P95 máxima (m)"] = max(r.queue_95_m for r in rows)
-                values[f"{branch} · capacidad (veh/h)"] = sum(r.capacity_veh_h for r in rows)
+                values[f"{branch} · capacidad (veh/h)"] = (
+                    "Carriles compartidos" if any(code == branch for code, _ in shared)
+                    else sum(r.capacity_veh_h for r in rows)
+                )
         return values

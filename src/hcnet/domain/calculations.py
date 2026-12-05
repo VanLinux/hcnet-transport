@@ -194,7 +194,7 @@ def calculate_intersection(
     try:
         project = prepare_project(project)
     except ValueError as exc:
-        raise CalculationError([str(exc)]) from exc
+        raise CalculationError(str(exc).splitlines()) from exc
     issues = validate_project(project)
     errors = [issue.display(project) for issue in issues if issue.severity == "error"]
     if errors:
@@ -246,8 +246,15 @@ def optimize_signal_timing(project: IntersectionProject) -> SignalOptimizationRe
     y mínimos normativos antes de implantarse.
     """
 
-    if not project.lane_groups:
-        raise CalculationError(["Agrega al menos un movimiento antes de optimizar."])
+    try:
+        project = prepare_project(project)
+    except ValueError as exc:
+        raise CalculationError(str(exc).splitlines()) from exc
+    errors = [
+        issue.display(project) for issue in validate_project(project) if issue.severity == "error"
+    ]
+    if errors:
+        raise CalculationError(errors)
     if project.optimization_method != "Webster":
         raise CalculationError(
             [f"El método de optimización '{project.optimization_method}' no está implementado."]
