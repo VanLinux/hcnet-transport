@@ -446,11 +446,13 @@ class ScenarioPanel(QScrollArea):
             )[metric]
             for _, p, r, _ in datasets
         ]
+        maximum = max((v for v in values if v is not None), default=0.0)
         for (label, project, _, plan), value in zip(datasets, values, strict=True):
             bar = QProgressBar()
             bar.setRange(0, 1000)
-            bar.setValue(round(1000 * value / max(max(values), 1e-9)))
-            bar.setFormat(f"{value:.2f} {self.chart_metric.currentText()}")
+            bar.setValue(round(1000 * value / max(maximum, 1e-9)) if value is not None else 0)
+            bar.setFormat(f"{value:.2f} {self.chart_metric.currentText()}" if value is not None
+                          else "Sin estimación por bloqueo")
             self.bars.addRow(label, bar)
             if plan is not None:
                 chart = SignalTimingDiagram()
@@ -479,6 +481,7 @@ class ScenarioPanel(QScrollArea):
                 "v/c crítico": result.critical_degree_of_saturation,
                 "Cola P95 máxima (m)": result.maximum_queue_95_m,
                 "Capacidad sumada (veh/h)": (
+                    "Cota por fase" if result.conditional else
                     "Carriles compartidos" if shared else
                     sum(r.capacity_veh_h for r in result.lane_groups)
                 ),
@@ -508,16 +511,28 @@ class ScenarioPanel(QScrollArea):
                         values[f"{label} · flujo ajustado (veh/h)"] = move.volume / move.phf
                         values[f"{label} · fase"] = str(group.signal_phase)
                         values[f"{label} · verde (s)"] = group.effective_green_s
+        if level == 3:
+            for move in result.movement_service:
+                group = groups[move.group_id]
+                label = f"{move.origin} → {move.destination} · {group.label}"
+                values[f"{label} · capacidad atribuida (veh/h)"] = move.capacity
+                values[f"{label} · demora (s/veh)"] = move.delay
+                values[f"{label} · P95 atribuida (m)"] = move.attributed_queue_95_m
         if level == 1:
             for branch, rows in access.items():
                 demand = sum(r.demand_flow_rate_veh_h for r in rows)
                 values[f"{branch} · demora (s/veh)"] = (
                     sum(r.control_delay_s_veh * r.demand_flow_rate_veh_h for r in rows) / demand
-                    if demand
-                    else 0
+                    if demand and all(r.control_delay_s_veh is not None for r in rows)
+                    else None if demand else 0
                 )
                 values[f"{branch} · v/c crítico"] = max(r.degree_of_saturation for r in rows)
-                values[f"{branch} · cola P95 máxima (m)"] = max(r.queue_95_m for r in rows)
+                lanes = [r for r in result.physical_lanes if r.origin == branch]
+                queues = [r.queue_95_m for r in rows if not r.uses_physical_lanes]
+                queues.extend(r.queue_95_m for r in lanes)
+                values[f"{branch} · cola P95 máxima (m)"] = (
+                    max(queues, default=0) if all(q is not None for q in queues) else None
+                )
                 values[f"{branch} · capacidad (veh/h)"] = (
                     "Carriles compartidos" if any(code == branch for code, _ in shared)
                     else sum(r.capacity_veh_h for r in rows)

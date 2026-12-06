@@ -569,3 +569,46 @@ def test_new_signal_rejects_incompatible_phase_and_preserves_selected_ids(app, m
     dialog.phase.setValue(group.signal_phase)
     dialog._accept_if_valid()
     assert dialog.result() == QDialog.DialogCode.Accepted
+
+
+def test_shared_lane_dialog_manual_validation_and_cancel(app):
+    from hcnet.domain.models import IntersectionProject, MovementInput
+    from hcnet.ui.shared_lanes import SharedLanesDialog
+
+    direct = LaneGroupInput(
+        identifier="directo", origin_branch="C", destination_branches=("A",),
+        lane_indices=(1, 2), lanes=2, movements=(MovementInput("A", 780, 0.92),),
+    )
+    turn = LaneGroupInput(
+        identifier="giro", origin_branch="C", destination_branches=("B",),
+        lane_indices=(2,), movements=(MovementInput("B", 540, 0.92),),
+    )
+    project = IntersectionProject(lane_groups=[direct, turn])
+    dialog = SharedLanesDialog(project)
+    assert dialog.branch.currentData() == "C"
+    assert dialog.lanes.item(1, 2).text() == "Compartido en una fase"
+    dialog.method.setCurrentIndex(dialog.method.findData("manual"))
+    dialog._cells[1].setValue(100)
+    dialog._cells[2].setValue(25)
+    assert not dialog.apply.isEnabled()
+    dialog._cells[2].setValue(0)
+    assert dialog.apply.isEnabled()
+    dialog.units.setCurrentIndex(dialog.units.findData("volume"))
+    assert dialog._cells[1].value() == pytest.approx(780)
+    assert dialog.profiles["directo"]["A"].reference_volume == 780
+    dialog.reject()
+    assert not project.lane_allocations
+
+    window = MainWindow()
+    window._load_project_into_ui(project)
+    assert "1 carril compartido" in window.shared_lane_indicator.text()
+    assert window.calculate(switch_tab=False, show_errors=False)
+    assert window.physical_table.rowCount() == 2
+    project.lane_groups[1].signal_phase = 2
+    window._load_project_into_ui(project)
+    assert window.calculate(switch_tab=False, show_errors=False)
+    assert window.last_result.conditional
+    assert window.delay_card.value.text() == "—"
+    assert not window.optimize_button.isEnabled()
+    window.dirty = False
+    window.close()

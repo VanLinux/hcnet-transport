@@ -11,6 +11,12 @@ La estructura se alinea con el marco analítico de intersecciones semaforizadas 
 con HCS: faltan tratamientos que dependen de la geometría, control, interacción entre
 movimientos, llegadas coordinadas y colas iniciales.
 
+## Carriles compartidos en intersecciones
+
+La [guía de carriles compartidos](CARRILES_COMPARTIDOS.md) describe la conservación
+de aforo por movimiento, la carga de servicio por carril y fase, las proporciones
+fijas en escenarios y el diagnóstico de bloqueo en SUMO.
+
 ## 2. Convenciones
 
 | Símbolo | Definición | Unidad |

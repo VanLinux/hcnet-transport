@@ -137,30 +137,14 @@ def phase_diagnostics(
 ) -> list[tuple[str, str]]:
     issues = []
     for (branch, lane), groups in shared_lanes(project.lane_groups).items():
-        for phase in sorted({group.signal_phase for group in groups}):
-            simultaneous = [g for g in groups if g.signal_phase == phase]
-            if len(simultaneous) > 1:
-                same_lanes = len({frozenset(g.lane_indices) for g in simultaneous}) == 1
-                action = (
-                    "Agrupa los destinos que comparten todos esos carriles."
-                    if same_lanes else
-                    "Verifica la asignación por destino. El método no reparte "
-                    "la capacidad cuando los grupos comparten solo parte de sus carriles."
-                )
-                labels = " y ".join(g.label for g in simultaneous)
-                issues.append((
-                    "error",
-                    f"Fase {phase}, ramal {branch}, carril {lane}: "
-                    f"{labels} usan el mismo carril y pueden duplicar capacidad. {action}",
-                ))
         if len({group.signal_phase for group in groups}) > 1:
             uses = ", ".join(f"{g.label} (fase {g.signal_phase})" for g in groups)
             issues.append(
                 (
                     "warning",
                     f"Ramal {branch}, carril {lane}: compartido entre fases por {uses}. "
-                    "Verifica el bloqueo entre colas y giros. Las capacidades por grupo son "
-                    "estimaciones y el método no representa la interacción de sus colas.",
+                    "Verifica el bloqueo entre colas y giros. Las cotas sin bloqueo requieren "
+                    "contraste con observaciones o con SUMO calibrado.",
                 )
             )
     groups = [group for group in project.lane_groups if active_group(group)]
@@ -181,12 +165,9 @@ def incompatible_groups(project: IntersectionProject) -> set[frozenset[str]]:
     """Pares que no deben recibir verde simultáneo durante la optimización."""
     result = set()
     for first, second in combinations(project.lane_groups, 2):
-        same_lane = first.origin_branch == second.origin_branch and (
-            set(first.lane_indices) & set(second.lane_indices)
-        )
         conflicts = _route_conflicts(project, first, second)
         # Una convergencia indeterminada no debe introducirse por reasignación automática.
-        if same_lane or any(
+        if any(
             severity == "error" or first.signal_phase != second.signal_phase
             for severity, _ in conflicts
         ):

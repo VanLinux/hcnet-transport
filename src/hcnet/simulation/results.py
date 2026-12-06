@@ -12,6 +12,7 @@ from statistics import mean, stdev
 from xml.etree import ElementTree as ET
 
 from hcnet.simulation.options import POLLUTANTS
+from hcnet.simulation.shared_metrics import SharedLaneSamples
 
 T95 = (12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228, 2.201)
 TRIP_FIELDS = {
@@ -134,38 +135,6 @@ def parse_run(
     if len(frames) != options.duration:
         raise ValueError("SUMO no devolvió la serie completa de colas para el periodo medido.")
 
-    emissions = [[0.0] * len(pollutants) for _ in range(options.duration)]
-    by_type = defaultdict(lambda: [0.0] * len(pollutants))
-    stopped = [[0] * len(indexed) for _ in range(options.duration)]
-    in_queue = [[0] * len(indexed) for _ in range(options.duration)]
-    frames.clear()
-    with cancellable_rows(directory / "emissions.xml.gz", "timestep") as samples:
-        for sample in samples:
-            check()
-            index = round(float(sample.attrib["time"])) - measurement_start
-            if not 0 <= index < options.duration:
-                continue
-            frames.add(index)
-            for vehicle in sample.iter("vehicle"):
-                a = vehicle.attrib
-                amounts = [
-                    float(a[key])
-                    / (1_000_000 if key == "CO2" else 1 if key == "electricity" else 1000)
-                    for key in pollutants
-                ]  # Paso de integración de 1 s.
-                for i, amount in enumerate(amounts):
-                    emissions[index][i] += amount
-                    by_type[a["type"]][i] += amount
-                if a.get("lane") in indexed and float(a["speed"]) < 0.1:
-                    lane = a["lane"]
-                    lane_index = indexed[lane]
-                    stopped[index][lane_index] += 1
-                    extent = queue[index][lane_index]
-                    if extent > 0 and network.lanes[lane][2] - float(a["pos"]) <= extent + 0.1:
-                        in_queue[index][lane_index] += 1
-    if len(frames) != options.duration:
-        raise ValueError("SUMO no devolvió la serie completa de emisiones para el periodo medido.")
-
     signal = [None] * options.duration
     if signals:
         phase_numbers = [
@@ -186,6 +155,47 @@ def parse_run(
         if any(item is None for item in signal):
             raise ValueError("SUMO no devolvió los estados del semáforo para el periodo medido.")
 
+    shared = SharedLaneSamples(directory / "demand.rou.xml", network, check) if signals else None
+    emissions = [[0.0] * len(pollutants) for _ in range(options.duration)]
+    by_type = defaultdict(lambda: [0.0] * len(pollutants))
+    stopped = [[0] * len(indexed) for _ in range(options.duration)]
+    in_queue = [[0] * len(indexed) for _ in range(options.duration)]
+    frames.clear()
+    with cancellable_rows(directory / "emissions.xml.gz", "timestep") as samples:
+        for sample in samples:
+            check()
+            index = round(float(sample.attrib["time"])) - measurement_start
+            if not 0 <= index < options.duration:
+                continue
+            frames.add(index)
+            for vehicle in sample.iter("vehicle"):
+                a = vehicle.attrib
+                if shared and shared.shared:
+                    lane_id = a.get("lane")
+                    lane_index = indexed.get(lane_id)
+                    extent = queue[index][lane_index] if lane_index is not None else 0.0
+                    length = network.lanes[lane_id][2] if lane_index is not None else 0.0
+                    shared.observe(a, index, signal[index][1], queue_extent=extent, length=length)
+                amounts = [
+                    float(a[key])
+                    / (1_000_000 if key == "CO2" else 1 if key == "electricity" else 1000)
+                    for key in pollutants
+                ]  # Paso de integración de 1 s.
+                for i, amount in enumerate(amounts):
+                    emissions[index][i] += amount
+                    by_type[a["type"]][i] += amount
+                if a.get("lane") in indexed and float(a["speed"]) < 0.1:
+                    lane = a["lane"]
+                    lane_index = indexed[lane]
+                    stopped[index][lane_index] += 1
+                    extent = queue[index][lane_index]
+                    if extent > 0 and network.lanes[lane][2] - float(a["pos"]) <= extent + 0.1:
+                        in_queue[index][lane_index] += 1
+            if shared and shared.shared:
+                shared.finish_second()
+    if len(frames) != options.duration:
+        raise ValueError("SUMO no devolvió la serie completa de emisiones para el periodo medido.")
+
     lane_stats = {
         lane: queue_stats([row[index] for row in queue]) for lane, index in indexed.items()
     }
@@ -198,6 +208,8 @@ def parse_run(
     }
     global_queue = queue_stats([max(row) for row in queue])
     metrics = {k: mean(v) for k, v in fields.items()}
+    if shared:
+        metrics.update(shared.metrics())
     metrics.update(
         {
             "Cola media · extensión máxima instantánea, m": global_queue["mean"],

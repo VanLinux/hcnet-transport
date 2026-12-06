@@ -12,7 +12,7 @@ from hcnet.domain.calibration import EmpiricalFactor, FieldCalibration
 from hcnet.domain.roundabout import RoundaboutInput
 from hcnet.domain.transit import TransitLineInput
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 AZIMUTHS = dict(zip(
     ("Norte", "Noreste", "Oriente", "Sureste", "Sur", "Suroeste", "Poniente", "Noroeste"),
     range(0, 360, 45), strict=True,
@@ -31,6 +31,17 @@ class MovementInput:
     heavy_percent: float = 0
     enabled: bool = True
     operation: str = "Protegido"
+
+
+@dataclass(frozen=True, slots=True)
+class LaneAllocation:
+    """Proporciones por carril físico (0–1), con su procedencia."""
+
+    method: str = "balanced"
+    shares: dict[int, float] = field(default_factory=dict)
+    source: str = ""
+    confirmed_split: bool = False
+    reference_volume: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,6 +193,7 @@ class IntersectionProject:
     signal_optimization: SignalOptimizationResult | None = None
     last_evaluated: dict[str, Any] | None = None
     phases: list[PhaseInput] = field(default_factory=list)
+    lane_allocations: dict[str, dict[str, LaneAllocation]] = field(default_factory=dict)
     scenarios: list[Scenario] = field(default_factory=list)
     study_settings: dict[str, Any] = field(default_factory=dict)
     studies: dict[str, Any] = field(default_factory=dict)
@@ -233,6 +245,7 @@ class IntersectionProject:
         raw_optimization = data.pop("signal_optimization", None)
         raw_phases = data.pop("phases", [])
         raw_scenarios = data.pop("scenarios", [])
+        allocations = _parse_lane_allocations(data.pop("lane_allocations", {}))
         if not isinstance(raw_phases, list) or not isinstance(raw_scenarios, list):
             raise ValueError("Las fases y escenarios deben ser listas.")
         scenarios = []
@@ -385,9 +398,31 @@ class IntersectionProject:
             signal_optimization=SignalOptimizationResult.from_dict(raw_optimization),
             phases=[PhaseInput(**phase) for phase in raw_phases],
             scenarios=scenarios,
+            lane_allocations=allocations,
             branch_count=branch_count,
             **{key: value for key, value in clean_project.items() if key != "branch_count"},
         )
+
+
+def _parse_lane_allocations(raw: Any) -> dict[str, dict[str, LaneAllocation]]:
+    try:
+        return {
+            group: {
+                destination: LaneAllocation(
+                    method=str(item.get("method", "balanced")),
+                    shares={int(lane): float(share) for lane, share in
+                            item.get("shares", {}).items()},
+                    source=str(item.get("source", "")),
+                    confirmed_split=item.get("confirmed_split", False) is True,
+                    reference_volume=(None if item.get("reference_volume") is None
+                                      else float(item["reference_volume"])),
+                )
+                for destination, item in moves.items()
+            }
+            for group, moves in raw.items()
+        }
+    except (AttributeError, TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("El reparto por carril guardado tiene un formato inválido.") from exc
 
 
 def _parse_branches(raw: list[dict[str, Any]] | None) -> list[BranchInput]:
@@ -526,32 +561,86 @@ class LaneGroupResult:
     saturation_flow_veh_h: float
     capacity_veh_h: float
     degree_of_saturation: float
-    uniform_delay_s_veh: float
-    incremental_delay_s_veh: float
-    initial_queue_delay_s_veh: float
-    control_delay_s_veh: float
+    uniform_delay_s_veh: float | None
+    incremental_delay_s_veh: float | None
+    initial_queue_delay_s_veh: float | None
+    control_delay_s_veh: float | None
     level_of_service: str
-    red_arrivals_veh_cycle: float
-    residual_demand_veh: float
-    average_queue_veh: float
-    queue_95_veh: float
-    queue_95_m: float
+    red_arrivals_veh_cycle: float | None
+    residual_demand_veh: float | None
+    average_queue_veh: float | None
+    queue_95_veh: float | None
+    queue_95_m: float | None
     free_flow_travel_time_s: float
-    travel_time_s: float
+    travel_time_s: float | None
     warnings: tuple[str, ...] = ()
+    uses_physical_lanes: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class LaneAllocationRow:
+    group_id: str
+    origin: str
+    destination: str
+    lane: int
+    phase: int
+    operation: str
+    fraction: float
+    observed: float
+    adjusted: float
+    saturation_flow: float
+    method: str
+    source: str
+
+
+@dataclass(frozen=True, slots=True)
+class PhysicalLaneResult:
+    origin: str
+    lane: int
+    phase: int
+    green_s: float
+    observed: float
+    adjusted: float
+    storage_m: float
+    capacity: float
+    saturation: float
+    delay: float | None
+    queue_95_m: float | None
+    los: str
+    conditional: bool
+
+
+@dataclass(frozen=True, slots=True)
+class MovementServiceResult:
+    group_id: str
+    origin: str
+    destination: str
+    phase: int
+    adjusted: float
+    capacity: float
+    saturation: float
+    delay: float | None
+    attributed_queue_95_m: float | None
 
 
 @dataclass(frozen=True, slots=True)
 class IntersectionResult:
     lane_groups: tuple[LaneGroupResult, ...]
     total_entering_volume_veh_h: float
-    weighted_control_delay_s_veh: float
+    weighted_control_delay_s_veh: float | None
     level_of_service: str
     critical_degree_of_saturation: float
     critical_lane_group: str
-    maximum_queue_95_m: float
-    weighted_travel_time_s: float
+    maximum_queue_95_m: float | None
+    weighted_travel_time_s: float | None
     warnings: tuple[str, ...] = ()
+    physical_lanes: tuple[PhysicalLaneResult, ...] = ()
+    lane_distribution: tuple[LaneAllocationRow, ...] = ()
+    movement_service: tuple[MovementServiceResult, ...] = ()
+
+    @property
+    def conditional(self) -> bool:
+        return self.weighted_control_delay_s_veh is None
 
 
 @dataclass(frozen=True, slots=True)

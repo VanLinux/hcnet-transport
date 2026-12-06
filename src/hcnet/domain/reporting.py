@@ -7,6 +7,7 @@ from math import cos, radians, sin
 
 from hcnet import __version__
 from hcnet.domain.emissions import emission_difference
+from hcnet.domain.lane_distribution import METHOD_LABELS
 from hcnet.domain.models import (
     IntersectionProject,
     IntersectionResult,
@@ -25,7 +26,25 @@ from hcnet.simulation.results import unpack
 def calculation_trace_html(
     project: IntersectionProject,
     result: LaneGroupResult,
+    intersection: IntersectionResult | None = None,
 ) -> str:
+    if result.uses_physical_lanes:
+        rows = []
+        for move in intersection.lane_distribution if intersection else ():
+            if move.group_id == result.identifier:
+                rows.append(
+                    f"<li>{escape(move.destination)}, carril {move.lane}: "
+                    f"{move.fraction:.2%}, {move.adjusted:.1f} veh/h ajustados, "
+                    f"descarga {move.saturation_flow:.1f} veh/h · {escape(move.source)}</li>"
+                )
+        return (
+            f"<h2>{escape(result.label)}</h2><p>Capacidad atribuida: "
+            f"{result.capacity_veh_h:.1f} veh/h · X del carril crítico: "
+            f"{result.degree_of_saturation:.3f}.</p><p>"
+            "La carga por carril y fase es la suma de v/s de sus movimientos. "
+            "Para obtener X se divide entre el verde relativo.</p>"
+            "<p>" + escape(" ".join(result.warnings)) + "</p><ul>" + "".join(rows) + "</ul>"
+        )
     source = next(group for group in project.lane_groups if group.identifier == result.identifier)
     f = result.factors
     cycle = project.cycle_length_s
@@ -147,8 +166,9 @@ def latex_report(project: IntersectionProject, result: IntersectionResult) -> st
         (
             f"{_latex_escape(row.label)} & {row.demand_flow_rate_veh_h:.1f} & "
             f"{row.saturation_flow_veh_h:.1f} & {row.capacity_veh_h:.1f} & "
-            f"{row.degree_of_saturation:.3f} & {row.control_delay_s_veh:.1f} & "
-            f"{row.level_of_service} & {row.queue_95_m:.1f} & {row.travel_time_s:.1f} \\\\"
+            f"{row.degree_of_saturation:.3f} & {_metric(row.control_delay_s_veh)} & "
+            f"{_latex_escape(row.level_of_service)} & {_metric(row.queue_95_m)} & "
+            f"{_metric(row.travel_time_s)} " + r"\\"
         )
         for row in result.lane_groups
     )
@@ -177,6 +197,7 @@ def latex_report(project: IntersectionProject, result: IntersectionResult) -> st
     warnings = "\n".join(f"  \\item {_latex_escape(item)}" for item in warning_items)
 
     groups_by_id = {group.identifier: group for group in project.lane_groups}
+    physical_section = _physical_lanes_latex(result)
     detail_sections = "\n".join(
         _lane_group_latex(groups_by_id[row.identifier], row)
         for row in result.lane_groups
@@ -271,6 +292,7 @@ Letra & Ramal & Ubicación & Azimut ($^\circ$) & Entrada & Salida \\
 \end{{tabular}}}}\par
 
 {movement_data}
+{physical_section}
 
 \subsection{{Notas del proyecto}}
 {notes}
@@ -280,13 +302,13 @@ Letra & Ramal & Ubicación & Azimut ($^\circ$) & Entrada & Salida \\
   \textbf{{Volumen total de entrada}} &
     {result.total_entering_volume_veh_h:.1f} veh/h \\
   \textbf{{Demora de control ponderada}} &
-    {result.weighted_control_delay_s_veh:.1f} s/veh \\
-  \textbf{{Nivel de servicio}} & {result.level_of_service} \\
+    {_metric(result.weighted_control_delay_s_veh)} s/veh \\
+  \textbf{{Nivel de servicio}} & {_latex_escape(result.level_of_service)} \\
   \textbf{{Grado de saturación crítico}} &
     {result.critical_degree_of_saturation:.3f} \\
   \textbf{{Grupo crítico}} & {_latex_escape(result.critical_lane_group)} \\
-  \textbf{{Cola P95 máxima aproximada}} & {result.maximum_queue_95_m:.1f} m \\
-  \textbf{{Tiempo de viaje ponderado}} & {result.weighted_travel_time_s:.1f} s \\
+  \textbf{{Cola P95 máxima aproximada}} & {_metric(result.maximum_queue_95_m)} m \\
+  \textbf{{Tiempo de viaje ponderado}} & {_metric(result.weighted_travel_time_s)} s \\
 \end{{tabular}}
 
 \section{{Resultados por grupo de carriles}}
@@ -531,6 +553,9 @@ def _alternatives_latex(project: IntersectionProject, original: IntersectionResu
                  sum(r.capacity_veh_h for r in result.lane_groups))
             )
         for label, old, new in metrics:
+            if old is None or new is None:
+                rows.append(f"{label} & {_metric(old, 2)} & {_metric(new, 2)} & -- & -- " + r"\\")
+                continue
             difference = new - old
             percentage = f"{difference/old:+.1%}".replace("%", r"\%") if old else "---"
             rows.append(
@@ -542,17 +567,22 @@ def _alternatives_latex(project: IntersectionProject, original: IntersectionResu
                     rf"{label} & \textcolor{{gray}}{{\rule{{{old*scale:.2f}pt}}{{5pt}}}} "
                     rf"& \textcolor{{blue!70!black}}{{\rule{{{new*scale:.2f}pt}}{{5pt}}}} \\"
                 )
-        rows.append(f"LOS & {original.level_of_service} & {result.level_of_service} & -- & -- "
-                    + r"\\")
+        rows.append(
+            f"LOS & {_latex_escape(original.level_of_service)} & "
+            f"{_latex_escape(result.level_of_service)} & -- & -- " + r"\\"
+        )
         original_rows = {r.identifier: r for r in original.lane_groups}
         group_rows = []
         for g, row in zip(configured.lane_groups, result.lane_groups, strict=True):
-            delta = row.control_delay_s_veh - original_rows[g.identifier].control_delay_s_veh
+            previous = original_rows[g.identifier].control_delay_s_veh
+            delta = (row.control_delay_s_veh - previous
+                     if row.control_delay_s_veh is not None and previous is not None else None)
+            delta_label = f"{delta:+.1f}" if delta is not None else "---"
             group_rows.append(
                 f"{_latex_escape(g.label)} & {g.signal_phase} & {g.effective_green_s:.2f} & "
                 f"{row.capacity_veh_h:.1f} & {row.degree_of_saturation:.3f} & "
-                f"{row.control_delay_s_veh:.1f} & {delta:+.1f} & {row.queue_95_m:.1f} & "
-                f"{row.level_of_service} "
+                f"{_metric(row.control_delay_s_veh)} & {delta_label} & {_metric(row.queue_95_m)} & "
+                f"{_latex_escape(row.level_of_service)} "
                 + r"\\"
             )
         phases = ", ".join(
@@ -564,7 +594,11 @@ def _alternatives_latex(project: IntersectionProject, original: IntersectionResu
             "Demora, cola y saturación" if "Pareto" in scenario.plan.method
             else controls["objective"]
         )
-        conclusion = result.weighted_control_delay_s_veh - original.weighted_control_delay_s_veh
+        current_delay = original.weighted_control_delay_s_veh
+        future_delay = result.weighted_control_delay_s_veh
+        change = (f"Cambio de demora global: {future_delay - current_delay:+.2f} s/veh."
+                  if current_delay is not None and future_delay is not None
+                  else "Demora global sin estimación por bloqueo entre fases.")
         obs = _latex_escape(str(controls.get("termination", "")))
         sections.extend([
             rf"\subsection{{Escenario {i}: {_latex_escape(scenario.name)}}}",
@@ -586,9 +620,10 @@ def _alternatives_latex(project: IntersectionProject, original: IntersectionResu
             r"\midrule", *group_rows, r"\bottomrule\end{longtable}\normalsize",
             r"\begin{tabular}{lll}\toprule Indicador & Actual & Alternativa \\ \midrule",
             *bars, r"\bottomrule\end{tabular}\par",
+            _physical_lanes_latex(result, heading="Reparto y operación de la alternativa"),
             _timeline_latex(configured, scenario.plan),
             _phase_figures(configured, scenario.plan) if controls["regroup"] else "",
-            f"Cambio de demora global: {conclusion:+.2f} s/veh. "
+            change + " "
             f"El v/c crítico pasa de {original.critical_degree_of_saturation:.3f} a "
             f"{result.critical_degree_of_saturation:.3f}. "
             "Los indicadores se comparan con el mismo motor operacional de HCNet.",
@@ -780,6 +815,61 @@ La geometría es preliminar.
 """)
 
 
+
+def _metric(value: float | None, digits: int = 1) -> str:
+    return "---" if value is None else f"{value:.{digits}f}"
+
+
+def _physical_lanes_latex(
+    result: IntersectionResult, *, heading: str = "Carriles compartidos",
+) -> str:
+    if not result.physical_lanes:
+        return ""
+    groups = {r.identifier for r in result.lane_groups if r.uses_physical_lanes}
+    profiles = [
+        f"{_latex_escape(r.origin)}--{_latex_escape(r.destination)} & {r.lane} & {r.phase} & "
+        f"{100*r.fraction:.3f} & {r.observed:.1f} & {r.adjusted:.1f} & {r.saturation_flow:.1f} & "
+        f"{_latex_escape(METHOD_LABELS[r.method])} & {_latex_escape(r.source)} " + r"\\"
+        for r in result.lane_distribution if r.group_id in groups
+    ]
+    rows = [
+        f"{_latex_escape(r.origin)} & {r.lane} & {r.phase} & {r.green_s:.1f} & "
+        f"{r.adjusted:.1f} & {r.capacity:.1f} & {r.saturation:.3f} & "
+        f"{_metric(r.delay)} & {_metric(r.queue_95_m)} & "
+        + ("Cota" if r.conditional else "Analítico") + r"\\"
+        for r in result.physical_lanes
+    ]
+    movements = [
+        f"{_latex_escape(r.origin)}--{_latex_escape(r.destination)} & {r.phase} & "
+        f"{r.adjusted:.1f} & {r.capacity:.1f} & {r.saturation:.3f} & "
+        f"{_metric(r.delay)} & {_metric(r.attributed_queue_95_m)} " + r"\\"
+        for r in result.movement_service
+    ]
+    return "\n".join([
+        rf"\subsection{{{heading}}}",
+        r"El reparto de aforo conserva el total observado $V$ y el flujo ajustado $v$. "
+        r"Las tasas $s$ incluyen pesados por movimiento y factores empíricos por carril. "
+        r"El reparto explícito representa el efecto de utilización desigual de carriles.",
+        r"\scriptsize\begin{longtable}{lrrrrrrp{3.4cm}p{2.4cm}}\toprule",
+        r"O--D & Carril & Fase & \% & $V$ & $v$ & $s$ & Método & Procedencia \\ \midrule",
+        *profiles, r"\bottomrule\end{longtable}",
+        r"\begin{longtable}{lrrrrrrrrl}\toprule",
+        r"Ramal & Carril & Fase & $g$ (s) & $v$ & $c$ & $X$ & $d$ & P95 (m) & Tipo \\ \midrule",
+        *rows, r"\bottomrule\end{longtable}",
+        r"\begin{longtable}{lrrrrrr}\toprule",
+        r"O--D & Fase & $v$ & $c$ atribuida & $X$ crítico & $d$ & P95 atribuida (m)"
+        r" \\ \midrule",
+        *movements, r"\bottomrule\end{longtable}\normalsize",
+        r"Los flujos y capacidades están en veh/h. Cada intervalo usa un carril físico y "
+        r"$X=\sum_m(v_{mi}/s_{mi})/(g/C)$. Los cupos atribuidos a los movimientos dependen "
+        r"de su mezcla. Los percentiles por carril se interpretan individualmente.",
+        "Las cotas por fase suponen descarga sin bloqueo. Sin estimación analítica de demora, "
+        "colas, viaje ni LOS cuando varias fases comparten el carril con demanda positiva. "
+        "Esta interacción puede evaluarse con SUMO y calibración de campo."
+        if result.conditional else "",
+    ])
+
+
 def _lane_group_latex(
     source: LaneGroupInput,
     result: LaneGroupResult,
@@ -798,6 +888,14 @@ def _lane_group_latex(
             f"Coeficiente {field.coefficient:.4f}. Fuente: {_latex_escape(field.source)}."
         )
     calibration_text = "\n".join(calibration)
+    if result.uses_physical_lanes:
+        return rf"""\subsection{{{_latex_escape(result.label)}}}
+Demanda ajustada {result.demand_flow_rate_veh_h:.1f} veh/h.
+Capacidad atribuida {result.capacity_veh_h:.1f} veh/h.
+Saturación crítica del carril físico {result.degree_of_saturation:.3f}.
+{_latex_escape(" ".join(result.warnings))}
+{calibration_text}
+"""
     return rf"""
 \subsection{{{_latex_escape(result.label)}}}
 Fase {source.signal_phase}, verde {source.effective_green_s:.2f} s.

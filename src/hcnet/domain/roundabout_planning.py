@@ -216,7 +216,10 @@ def intersection_metrics(project):
     project = prepare_project(project)
     labels = {g.identifier: g.origin_branch for g in project.lane_groups}
     for lane in result.lane_groups:
-        arms[labels[lane.identifier]].append(lane.queue_95_m)
+        if not lane.uses_physical_lanes:
+            arms[labels[lane.identifier]].append(lane.queue_95_m)
+    for lane in result.physical_lanes:
+        arms[lane.origin].append(lane.queue_95_m)
     capacity = (
         None if shared_lanes(project.lane_groups)
         else sum(r.capacity_veh_h for r in result.lane_groups)
@@ -227,12 +230,17 @@ def intersection_metrics(project):
         "reserve": capacity - rate if capacity is not None else None,
         "x": result.critical_degree_of_saturation,
         "delay": delay,
-        "delay_rate": rate * delay / 3600,
-        "delay_total": rate * delay * project.analysis_period_h / 3600,
+        "delay_rate": rate * delay / 3600 if delay is not None else None,
+        "delay_total": (
+            rate * delay * project.analysis_period_h / 3600 if delay is not None else None
+        ),
         "los": result.level_of_service,
         "queue_m": result.maximum_queue_95_m,
         "travel": result.weighted_travel_time_s,
-        "arm_queue": {key: max(values, default=0) for key, values in arms.items()},
+        "arm_queue": {
+            key: max(values, default=0) if all(v is not None for v in values) else None
+            for key, values in arms.items()
+        },
     }
 
 

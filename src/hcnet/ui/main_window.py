@@ -50,6 +50,7 @@ from hcnet.domain.calculations import (
     CalculationError,
     calculate_intersection,
 )
+from hcnet.domain.lane_distribution import lane_movements, lane_usage
 from hcnet.domain.models import (
     BranchInput,
     IntersectionProject,
@@ -83,6 +84,7 @@ from hcnet.ui.charts import IntersectionSketch, SaturationChart, SignalTimingDia
 from hcnet.ui.dialogs import LaneGroupDialog, SignalHeadDialog, confirm_head_changes
 from hcnet.ui.roundabout_engineering import RoundaboutEngineering
 from hcnet.ui.roundabout_tab import RoundaboutTab
+from hcnet.ui.shared_lanes import SharedLanesDialog, metric
 from hcnet.ui.signal_workspace import OptimizationDialog, PhaseEditor, ScenarioPanel
 from hcnet.ui.studies import IntersectionStudies
 from hcnet.ui.styles import COLORS, LOS_COLORS, dark_active, set_theme, set_ui_font, themed_text
@@ -739,6 +741,16 @@ class MainWindow(QMainWindow):
             heading.addWidget(button)
         layout.addLayout(heading)
 
+        allocation_bar = QHBoxLayout()
+        configure = QPushButton("Configurar carriles compartidos")
+        configure.clicked.connect(self._configure_shared_lanes)
+        allocation_bar.addWidget(configure)
+        self.shared_lane_indicator = QLabel()
+        self.shared_lane_indicator.setObjectName("pageSubtitle")
+        allocation_bar.addWidget(self.shared_lane_indicator)
+        allocation_bar.addStretch()
+        layout.addLayout(allocation_bar)
+
         self.input_table = QTableWidget(0, 11)
         self.input_table.setHorizontalHeaderLabels(
             [
@@ -1042,6 +1054,21 @@ class MainWindow(QMainWindow):
         splitter.setSizes([280, 330])
         splitter.setMinimumHeight(430)
         layout.addWidget(splitter, 1)
+        self.physical_box = QGroupBox("Resultados por carril físico e intervalo")
+        physical_layout = QVBoxLayout(self.physical_box)
+        self.physical_table = QTableWidget(0, 10)
+        self.physical_table.setHorizontalHeaderLabels([
+            "Ramal", "Carril", "Fase", "V (veh/h)", "v (veh/h)", "Cap. (veh/h)",
+            "X", "Demora (s/veh)", "P95 (m)", "Tipo de resultado",
+        ])
+        self.physical_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.physical_table.verticalHeader().hide()
+        self.physical_table.horizontalHeader().setSectionResizeMode(
+            QHeaderView.ResizeMode.ResizeToContents
+        )
+        physical_layout.addWidget(self.physical_table)
+        layout.addWidget(self.physical_box)
+        self.physical_box.hide()
         return self._scrollable(page)
 
     def _build_trace_tab(self) -> QWidget:
@@ -1274,6 +1301,9 @@ class MainWindow(QMainWindow):
                 table.setItem(row, column, item)
         total = sum(float(table.item(i, 3).text().replace(",", ""))
                     for i in range(table.rowCount()))
+        count = sum(len(users) > 1 for users in lane_usage(lane_movements(self.project)).values())
+        label = "1 carril compartido" if count == 1 else f"{count} carriles compartidos"
+        self.shared_lane_indicator.setText(label if count else "")
         self.groups_summary.setText(
             f"{len(self.project.lane_groups)} grupos · Volumen total: {total:,.0f} veh/h · "
             "Doble clic para editar"
@@ -1283,6 +1313,16 @@ class MainWindow(QMainWindow):
         if hasattr(self, "sketch"):
             self.sketch.set_project(self.project)
             self.live_sketch.set_project(self.project)
+
+    def _configure_shared_lanes(self) -> None:
+        project = self._project_from_ui()
+        dialog = SharedLanesDialog(project, self)
+        if (
+            dialog.exec() == QDialog.DialogCode.Accepted
+            and dialog.profiles != project.lane_allocations
+        ):
+            self.project.lane_allocations = dialog.profiles
+            self._mark_dirty()
 
     def _phases_changed(self) -> None:
         self._refresh_input_table()
@@ -1374,6 +1414,7 @@ class MainWindow(QMainWindow):
         if answer == QMessageBox.StandardButton.Yes:
             removed_id = self.project.lane_groups[index].identifier
             del self.project.lane_groups[index]
+            self.project.lane_allocations.pop(removed_id, None)
             for head in self.project.signal_heads:
                 head.controlled_group_ids = tuple(
                     item for item in head.controlled_group_ids if item != removed_id
@@ -1604,22 +1645,31 @@ class MainWindow(QMainWindow):
         prepared = prepare_project(self.project)
         self._show_results(result, prepared)
         self.scenario_panel.refresh(self.project, result)
-        self.optimize_button.setEnabled(self.displayed_timeline is not None)
-        self._set_summary_status("Escenario 0 · Cálculo vigente")
+        self.optimize_button.setEnabled(
+            self.displayed_timeline is not None and not result.conditional
+        )
+        self.optimize_button.setToolTip(
+            "El bloqueo entre fases requiere evaluación con SUMO." if result.conditional else ""
+        )
+        self._set_summary_status(
+            "Escenario 0 · Cotas sin bloqueo" if result.conditional else
+            "Escenario 0 · Cálculo vigente"
+        )
         self.summary.setText(
             f"Nivel de servicio {result.level_of_service}\n"
-            f"Demora {result.weighted_control_delay_s_veh:.1f} s/veh\n"
+            f"Demora {metric(result.weighted_control_delay_s_veh)} s/veh\n"
             f"v/c crítico {result.critical_degree_of_saturation:.3f}\n"
-            f"Cola P95 máxima {result.maximum_queue_95_m:.1f} m\n"
+            f"Cola P95 máxima {metric(result.maximum_queue_95_m)} m\n"
             f"Volumen {result.total_entering_volume_veh_h:,.0f} veh/h\n"
-            f"Tiempo de viaje {result.weighted_travel_time_s:.1f} s\n\n"
+            f"Tiempo de viaje {metric(result.weighted_travel_time_s)} s\n\n"
             f"Grupo crítico\n{result.critical_lane_group}"
         )
         self._record_calculation("intersection")
         if switch_tab:
             self.detail_tabs.setCurrentWidget(self.results_tab)
             self.compact_view.setCurrentIndex(2)
-        self.statusBar().showMessage("Cálculo completado correctamente", 5000)
+        message = "Cotas sin bloqueo calculadas" if result.conditional else "Cálculo completado"
+        self.statusBar().showMessage(message, 5000)
         return True
 
     def calculate_transit(self, *_args, show_errors: bool = True) -> bool:
@@ -1674,9 +1724,9 @@ class MainWindow(QMainWindow):
             f"{self.project.name} · C = {self.project.cycle_length_s:.1f} s · "
             f"T = {self.project.analysis_period_h:.2f} h"
         )
-        los_color = LOS_COLORS[result.level_of_service]
+        los_color = LOS_COLORS.get(result.level_of_service)
         self.los_card.set_metric(f"LOS {result.level_of_service}", "Intersección", los_color)
-        self.delay_card.set_metric(f"{result.weighted_control_delay_s_veh:.1f}", "s/veh")
+        self.delay_card.set_metric(f"{metric(result.weighted_control_delay_s_veh)}", "s/veh")
         x_color = (
             COLORS["red"]
             if result.critical_degree_of_saturation > 1
@@ -1692,9 +1742,9 @@ class MainWindow(QMainWindow):
         self.volume_card.set_metric(
             f"{result.total_entering_volume_veh_h:,.0f}", "veh/h observados"
         )
-        self.queue_card.set_metric(f"{result.maximum_queue_95_m:.1f}", "m · aproximación crítica")
+        self.queue_card.set_metric(metric(result.maximum_queue_95_m), "m · aproximación crítica")
         self.travel_time_card.set_metric(
-            f"{result.weighted_travel_time_s:.1f}", "s · recorrido libre + demora"
+            f"{metric(result.weighted_travel_time_s)}", "s · recorrido libre + demora"
         )
 
         self.results_table.setRowCount(len(result.lane_groups))
@@ -1708,15 +1758,15 @@ class MainWindow(QMainWindow):
                 f"{row.saturation_flow_veh_h:,.1f}",
                 f"{row.capacity_veh_h:,.1f}",
                 f"{row.degree_of_saturation:.3f}",
-                f"{row.control_delay_s_veh:.1f}",
+                f"{metric(row.control_delay_s_veh)}",
                 row.level_of_service,
-                f"{row.average_queue_veh:.1f}",
-                f"{row.queue_95_veh:.1f}",
-                f"{row.queue_95_m:.1f}",
+                f"{metric(row.average_queue_veh)}",
+                f"{metric(row.queue_95_veh)}",
+                f"{metric(row.queue_95_m)}",
                 f"{source.free_flow_speed_kmh:.1f}",
                 f"{row.free_flow_travel_time_s:.1f}",
-                f"{row.travel_time_s:.1f}",
-                f"{row.residual_demand_veh:.1f}",
+                f"{metric(row.travel_time_s)}",
+                f"{metric(row.residual_demand_veh)}",
             ]
             for column, value in enumerate(values):
                 item = QTableWidgetItem(value)
@@ -1724,7 +1774,7 @@ class MainWindow(QMainWindow):
                     Qt.AlignmentFlag.AlignVCenter
                     | (Qt.AlignmentFlag.AlignLeft if column == 0 else Qt.AlignmentFlag.AlignCenter)
                 )
-                if column == 7:
+                if column == 7 and row.level_of_service in LOS_COLORS:
                     item.setBackground(QColor(LOS_COLORS[row.level_of_service]))
                     item.setForeground(QColor("#FFFFFF"))
                     font = item.font()
@@ -1732,6 +1782,17 @@ class MainWindow(QMainWindow):
                     item.setFont(font)
                 self.results_table.setItem(row_index, column, item)
 
+        self.physical_box.setVisible(bool(result.physical_lanes))
+        self.physical_table.setRowCount(len(result.physical_lanes))
+        for i, lane in enumerate(result.physical_lanes):
+            values = (
+                lane.origin, str(lane.lane), str(lane.phase), metric(lane.observed),
+                metric(lane.adjusted), metric(lane.capacity), f"{lane.saturation:.3f}",
+                metric(lane.delay), metric(lane.queue_95_m),
+                "Cota sin bloqueo" if lane.conditional else "Estimación analítica",
+            )
+            for col, text in enumerate(values):
+                self.physical_table.setItem(i, col, QTableWidgetItem(text))
         self.warning_list.clear()
         if result.warnings:
             self.warning_list.addItems(result.warnings)
@@ -1759,6 +1820,8 @@ class MainWindow(QMainWindow):
         self.queue_card.set_metric("—")
         self.travel_time_card.set_metric("—")
         self.results_table.setRowCount(0)
+        self.physical_box.hide()
+        self.physical_table.setRowCount(0)
         self.warning_list.clear()
         self.saturation_chart.set_result(None)
         self.trace_selector.clear()
@@ -1786,7 +1849,7 @@ class MainWindow(QMainWindow):
             None,
         )
         if row is not None:
-            trace = calculation_trace_html(prepare_project(self.project), row)
+            trace = calculation_trace_html(prepare_project(self.project), row, self.last_result)
             self.trace_browser.setHtml(themed_text(trace))
 
     def _open_trace_from_result(self, index) -> None:  # noqa: ANN001

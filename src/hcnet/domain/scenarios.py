@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections import defaultdict
 from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 from itertools import pairwise
@@ -13,6 +14,7 @@ from hcnet.domain.calculations import _allocate_greens, adjustment_factors, calc
 from hcnet.domain.models import (
     IntersectionProject,
     IntersectionResult,
+    LaneAllocation,
     PhaseInput,
     Scenario,
     SignalOptimizationResult,
@@ -67,6 +69,8 @@ def baseline_snapshot(project: IntersectionProject) -> dict:
         "optimization_method",
     ):
         del snapshot[key]
+    if not snapshot["lane_allocations"]:
+        del snapshot["lane_allocations"]
     for group in snapshot["lane_groups"]:
         if not group["empirical_factors"]:
             del group["empirical_factors"]
@@ -90,6 +94,8 @@ def baseline_key(project: IntersectionProject) -> str:
 
 
 def score(result: IntersectionResult) -> Metrics:
+    if result.conditional:
+        raise ValueError("El bloqueo entre fases impide comparar por demora o cola analítica.")
     return (
         result.weighted_control_delay_s_veh,
         result.maximum_queue_95_m,
@@ -99,8 +105,40 @@ def score(result: IntersectionResult) -> Metrics:
 
 def scenario_project(scenario: Scenario) -> IntersectionProject:
     base = IntersectionProject.from_dict(scenario.baseline)
-    return apply_plan(base, scenario.plan, scenario.settings.get("assignment", {}))
+    frozen = scenario.settings.get("lane_distribution")
+    if frozen is None:
+        frozen = fixed_distribution(calculate_intersection(base))
+    alternative = apply_plan(base, scenario.plan, scenario.settings.get("assignment", {}))
+    return with_fixed_distribution(alternative, frozen)
 
+
+
+def fixed_distribution(result: IntersectionResult) -> dict:
+    selected = {r.identifier for r in result.lane_groups if r.uses_physical_lanes}
+    frozen = {}
+    for row in result.lane_distribution:
+        if row.group_id not in selected:
+            continue
+        move = frozen.setdefault(row.group_id, {}).setdefault(row.destination, {
+            "shares": {}, "source": row.source,
+        })
+        move["shares"][str(row.lane)] = row.fraction
+    return frozen
+
+
+def with_fixed_distribution(project: IntersectionProject, frozen: dict) -> IntersectionProject:
+    if not frozen:
+        return project
+    configurations = {g: moves.copy() for g, moves in project.lane_allocations.items()}
+    for group, moves in frozen.items():
+        profiles = configurations.setdefault(group, {})
+        for destination, move in moves.items():
+            old = profiles.get(destination, LaneAllocation())
+            profiles[destination] = replace(
+                old, method="fixed", shares={int(i): p for i, p in move["shares"].items()},
+                source=move["source"],
+            )
+    return replace(project, lane_allocations=configurations)
 
 def evaluate_scenario(scenario: Scenario) -> IntersectionResult:
     return calculate_intersection(scenario_project(scenario))
@@ -171,7 +209,13 @@ def _spread(front: list[_Candidate], values: dict[_Candidate, Metrics]) -> list[
 
 
 def optimize(project: IntersectionProject, settings: SearchSettings) -> list[Scenario]:
-    calculate_intersection(project)  # La optimización requiere entradas originales válidas.
+    original_result = calculate_intersection(project)
+    if original_result.conditional:
+        raise ValueError(
+            "Los carriles compartidos entre fases requieren evaluar el bloqueo con SUMO. "
+            "La optimización analítica de ciclo o verdes queda deshabilitada para este caso."
+        )
+    frozen = fixed_distribution(original_result)
     base = prepare_project(project)
     program = timeline(base)
     if program is None:
@@ -208,18 +252,30 @@ def optimize(project: IntersectionProject, settings: SearchSettings) -> list[Sce
     if set(assignment) != set(numbers):
         raise ValueError("Para optimizar, cada fase necesita al menos un grupo de carriles activo.")
     conflicts = incompatible_groups(base)
+    physical_ids = {r.identifier for r in original_result.lane_groups if r.uses_physical_lanes}
     ratios = [
-        g.volume_veh_h
+        0.0 if g.identifier in physical_ids else g.volume_veh_h
         / g.peak_hour_factor
         / (g.base_saturation_flow_pc_h_ln * g.lanes * adjustment_factors(g).product)
         for g in base.lane_groups
     ]
-    if not any(ratios):
+    physical_loads = tuple(r for r in original_result.lane_distribution
+                           if r.group_id in physical_ids and r.adjusted > 0)
+    if not any(ratios) and not physical_loads:
         raise ValueError("Captura demanda mayor que cero antes de optimizar.")
 
     def phase_ratios(mapping: tuple[int, ...]) -> list[float]:
+        by_group = {g.identifier: p for g, p in zip(base.lane_groups, mapping, strict=True)}
+        resources = defaultdict(float)
+        for row in physical_loads:
+            resources[row.origin, row.lane, by_group[row.group_id]] += (
+                row.adjusted / row.saturation_flow
+            )
         return [
-            max((v for v, phase in zip(ratios, mapping, strict=True) if phase == n), default=0)
+            max(
+                max((v for v, phase in zip(ratios, mapping, strict=True) if phase == n), default=0),
+                max((v for (*_, phase), v in resources.items() if phase == n), default=0),
+            )
             for n in numbers
         ]
 
@@ -276,12 +332,12 @@ def optimize(project: IntersectionProject, settings: SearchSettings) -> list[Sce
         try:
             alternative = apply_plan(base, plan(c), mapping(c))
             result = calculate_intersection(
-                alternative,
+                with_fixed_distribution(alternative, frozen),
                 delay_model="Akçelik" if settings.method == METHODS[1] else "HCNet",
             )
+            cache[c] = score(result)
         except ValueError:
             return False
-        cache[c] = score(result)
         return True
 
     evaluated = [c for c in (webster, original) if assess(c)]
@@ -395,6 +451,7 @@ def optimize(project: IntersectionProject, settings: SearchSettings) -> list[Sce
                 **asdict(settings),
                 "locked_groups": list(settings.locked_groups),
                 "assignment": mapping(c),
+                "lane_distribution": frozen,
                 "iterations": iterations,
                 "evaluations": len(cache),
                 "termination": stop_reason,

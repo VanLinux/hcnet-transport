@@ -38,8 +38,13 @@ jobs:
           curl --fail --silent --show-error --location --retry 2 \
             https://sumo.dlr.de/releases/1.28.0/sumo-win64-1.28.0.zip \
             -o "$downloads/sumo-win64-1.28.0.zip"
-          curl --fail --silent --show-error --location --retry 2 \
-            https://www.gnu.org/licenses/lgpl-3.0.txt -o "$downloads/LGPL-3.0.txt"
+          if ! curl --fail --silent --show-error --location --connect-timeout 10 --max-time 25 \
+            https://www.gnu.org/licenses/lgpl-3.0.txt -o "$downloads/LGPL-3.0.txt"; then
+            curl --fail --silent --show-error --location --retry 2 --connect-timeout 10 \
+              https://raw.githubusercontent.com/spdx/license-list-data/v3.26.0/text/LGPL-3.0-only.txt \
+              -o "$downloads/LGPL-3.0.txt"
+          fi
+          grep -q 'GNU LESSER GENERAL PUBLIC LICENSE' "$downloads/LGPL-3.0.txt"
           for pkg in nsis_3.11-1_amd64.deb nsis-common_3.11-1_all.deb; do
             curl --fail --silent --show-error --location --retry 2 \
               "https://deb.debian.org/debian/pool/main/n/nsis/$pkg" -o "$downloads/$pkg"

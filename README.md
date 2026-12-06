@@ -8,7 +8,7 @@ Manual* (HCM).
 
 [![Pruebas](https://github.com/VanLinux/hcnet-transport/actions/workflows/tests.yml/badge.svg)](https://github.com/VanLinux/hcnet-transport/actions/workflows/tests.yml)
 [![Licencia: GPL v3](https://img.shields.io/badge/Licencia-GPLv3-blue.svg)](LICENSE)
-[![Versión](https://img.shields.io/badge/versión-3.6.1-3f444b.svg)](CHANGELOG.md)
+[![Versión](https://img.shields.io/badge/versión-3.7.0-3f444b.svg)](CHANGELOG.md)
 
 ## Versión 3.3
 
@@ -153,7 +153,8 @@ python3 -m venv .venv  # Solo la primera vez
 1. Selecciona el tipo de análisis. En una intersección semaforizada captura ciclo y
    periodo en **Proyecto**. Define ramales, carriles de entrada/salida y azimuts en **Geometría**.
 2. En **Movimientos** selecciona carriles y habilita rutas como `A → C`. Captura el aforo,
-   PHF y pesados de cada ruta y los parámetros del grupo.
+   PHF y pesados de cada ruta y los parámetros del grupo. Abre **Configurar carriles
+   compartidos** para revisar o ajustar el reparto. [Guía de carriles compartidos](docs/CARRILES_COMPARTIDOS.md)
 3. En **Semaforización** construye las fases, asigna grupos y captura los intervalos.
    La suma de intervalos debe cerrar el ciclo. Registra los semáforos que correspondan.
 4. Presiona **Calcular situación actual** o `F5`. Consulta el diagnóstico y los resultados.
