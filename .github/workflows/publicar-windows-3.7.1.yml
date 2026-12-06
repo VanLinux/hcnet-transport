@@ -1,0 +1,108 @@
+name: Publicar HCNet Transport 3.7.1 para Windows
+
+on:
+  push:
+    branches: [publicacion-windows-v3.7.1]
+
+permissions: {}
+
+concurrency:
+  group: publicar-windows-v3-7-1
+  cancel-in-progress: false
+
+env:
+  TAG: v3.7.1
+  SOURCE_SHA: 7a3a999666dd874118709aed8965c0e8d901b4b8
+  WORKFLOW: '436162698'
+
+jobs:
+  validar:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      actions: write
+      contents: read
+    outputs:
+      run_id: ${{ steps.windows.outputs.run_id }}
+    steps:
+      - name: Compilar y probar el instalador oficial de la etiqueta
+        id: windows
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          base="repos/$GITHUB_REPOSITORY"
+          test "$(gh api "$base/git/ref/tags/$TAG" --jq '.object.sha')" = "$SOURCE_SHA"
+          started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          response="$(gh api --method POST -H 'X-GitHub-Api-Version: 2026-03-10' \
+            "$base/actions/workflows/$WORKFLOW/dispatches" -f ref="$TAG")"
+          run_id="$(jq -r '.workflow_run_id // empty' <<<"$response")"
+          for attempt in {1..12}; do
+            if [[ -n "$run_id" ]]; then break; fi
+            run_id="$(gh api --method GET "$base/actions/workflows/$WORKFLOW/runs" \
+              -f event=workflow_dispatch -f head_sha="$SOURCE_SHA" -f created=">=$started" \
+              --jq '.workflow_runs[0].id // empty')"
+            if [[ -z "$run_id" ]]; then sleep 5; fi
+          done
+          [[ "$run_id" =~ ^[0-9]+$ ]]
+          echo "Compilación y prueba nativa: https://github.com/$GITHUB_REPOSITORY/actions/runs/$run_id"
+          for attempt in {1..95}; do
+            run="$(gh api "$base/actions/runs/$run_id")"
+            jq -e --arg sha "$SOURCE_SHA" --arg workflow "$WORKFLOW" \
+              '.head_sha == $sha and .event == "workflow_dispatch" and (.workflow_id | tostring) == $workflow' \
+              <<<"$run" >/dev/null
+            if [[ "$(jq -r '.status' <<<"$run")" == completed ]]; then
+              jq -e '.conclusion == "success"' <<<"$run" >/dev/null
+              gh api "$base/actions/runs/$run_id/jobs" | jq -e \
+                '.jobs as $jobs | all(["build", "verify"][]; . as $name | any($jobs[]; .name == $name and .conclusion == "success"))' \
+                >/dev/null
+              echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep 20
+          done
+          echo 'El flujo de Windows sigue en curso. Revisa la ejecución indicada.' >&2
+          exit 1
+
+  publicar:
+    needs: validar
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Adjuntar el instalador verificado y publicar la versión estable
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_RUN: ${{ needs.validar.outputs.run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          base="repos/$GITHUB_REPOSITORY"
+          [[ "$BUILD_RUN" =~ ^[0-9]+$ ]]
+          test "$(gh api "$base/git/ref/tags/$TAG" --jq '.object.sha')" = "$SOURCE_SHA"
+          cd "$RUNNER_TEMP"
+          gh run download "$BUILD_RUN" -R "$GITHUB_REPOSITORY" -n hcnet-installer
+          asset=HCNet_Transport_3.7.1_Windows11_x64.exe
+          mv HCNet-Setup.exe "$asset"
+          test "$(head -c 2 "$asset")" = MZ
+          checksum="$(sha256sum "$asset" | cut -d ' ' -f 1)"
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json body --jq '.body' |
+            sed '/^Versión preliminar para validación en Linux\.$/d; /^El instalador para Windows queda pendiente de la validación en Linux\.$/d' > notas.md
+          cat >> notas.md <<'NOTES'
+
+          ## Instalador para Windows 11 x64
+
+          Descarga y ejecuta el instalador adjunto. Incluye HCNet Transport, SUMO 1.28.0, netconvert, las dependencias de ejecución y el icono del programa. La instalación es local al usuario.
+          NOTES
+          printf '\n[Instalación, arranque, microsimulación y desinstalación verificados en GitHub Actions](https://github.com/%s/actions/runs/%s).\n\nSHA-256 del instalador: %s\n' \
+            "$GITHUB_REPOSITORY" "$BUILD_RUN" "$checksum" >> notas.md
+          gh release upload "$TAG" "$asset" -R "$GITHUB_REPOSITORY"
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets |
+            jq -e --arg name "$asset" --arg digest "sha256:$checksum" \
+              'any(.assets[]; .name == $name and .digest == $digest)' >/dev/null
+          gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --title 'HCNet Transport 3.7.1' \
+            --notes-file notas.md --prerelease=false --latest
+          echo "Instalador verificado: https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$asset"
