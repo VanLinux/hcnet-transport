@@ -1,0 +1,50 @@
+name: Publicar fuentes de HCNet Transport 3.7.1
+
+on:
+  push:
+    branches: [publicacion-fuentes-v3.7.1]
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      SOURCE_SHA: 7a3a999666dd874118709aed8965c0e8d901b4b8
+      SOURCE_TREE: 8a47320fdcbeebe94ca3ae9f55be8303a99f837c
+      PR_SHA: 255a22f3fe7d3e7944dea2a8c6247d6c03b62e45
+      TEST_RUN: '47601692168'
+    steps:
+      - name: Confirmar el código y la revisión aprobados
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$SOURCE_SHA" --jq '.commit.tree.sha')" = "$SOURCE_TREE"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq '.commit.sha')" = "$SOURCE_SHA"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$TEST_RUN" \
+            --jq '[.head_sha, .conclusion, .event] | @tsv' |
+            awk -v sha="$PR_SHA" '$1==sha && $2=="success" && $3=="pull_request"{ok=1} END{exit !ok}'
+      - name: Publicar versión preliminar de código fuente
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          cat > notas.md <<'NOTES'
+          Versión preliminar para validación en Linux.
+
+          - Los estudios de intersección abren con colas analíticas no estimables. SUMO usa la red y el programa físico para habilitar la ejecución.
+          - El contador del ciclo y el editor muestran intervalos reales y verdes efectivos por separado.
+          - El esquema 10 conserva la captura anterior y su supuesto de cálculo hasta que se confirma otra interpretación.
+          - Los estudios guardados se pueden exportar a LaTeX y consultar por corrida, aun con indicadores analíticos parciales.
+
+          [Guía del programa semafórico y de los estudios](https://github.com/VanLinux/hcnet-transport/blob/v3.7.1/docs/PROGRAMA_Y_ESTUDIOS.md)
+
+          El instalador para Windows queda pendiente de la validación en Linux.
+          NOTES
+          gh release create v3.7.1 -R "$GITHUB_REPOSITORY" --target "$SOURCE_SHA" \
+            --title "HCNet Transport 3.7.1 · Validación en Linux" --notes-file notas.md \
+            --prerelease
