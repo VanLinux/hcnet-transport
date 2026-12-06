@@ -2,6 +2,20 @@
 
 Todos los cambios relevantes de HCNet Transport se documentan en este archivo.
 
+## 3.7.0 · 2026-12-05
+
+- Configuración de carriles compartidos con reparto equilibrado, uniforme o manual, captura
+  por porcentaje o aforo, procedencia y vista previa por carril.
+- Demanda y carga de servicio por carril físico y fase. Los resultados de grupos con carriles
+  exclusivos y sin reparto explícito conservan el método anterior. El caso demostrativo
+  incorpora el cálculo físico donde comparten carril varios destinos.
+- Para carriles entre fases se publican cotas de capacidad sin bloqueo y se omiten los
+  indicadores de demora, colas, viaje y LOS afectados. SUMO reproduce el reparto de ingreso
+  y muestra descargas, cambios de carril y segundos de posible bloqueo en la cabeza de cola.
+- Proporciones fijas al comparar escenarios, diagnóstico de demanda O–D duplicada, matriz
+  y resultados por carril en LaTeX, y esquema 9 con lectura de proyectos anteriores.
+- [Guía y supuestos](docs/CARRILES_COMPARTIDOS.md).
+
 ## 3.6.1 · 2026-12-05
 
 - Recupera accesos vacíos en proyectos `.hcnet` cuando el ramal de origen es inequívoco.

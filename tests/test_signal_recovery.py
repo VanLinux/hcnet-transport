@@ -60,10 +60,12 @@ def test_open_save_and_diagnose_legacy_case(legacy_project, tmp_path):
     assert not project.phases and timeline(project) is None
     assert load_project(save_project(project, tmp_path / "salida.hcnet")) == project
     for candidate in (project, legacy_project):
-        with pytest.raises(CalculationError) as failure:
-            calculate_intersection(candidate)
-        message = str(failure.value)
-        assert "Fase 2, ramal C, carril 2" in message
+        result = calculate_intersection(candidate)
+        message = " ".join(result.warnings)
+        assert result.conditional
+        assert result.total_entering_volume_veh_h == 7580
+        c_flows = [r.observed for r in result.physical_lanes if r.origin == "C"]
+        assert c_flows == pytest.approx([660, 660])
         assert "Ramal B, carril 3" in message and "Ramal D, carril 1" in message
         assert "recepción indeterminada" in message
         assert "Semáforo 8" not in message and "acceso no puede estar vacío" not in message
@@ -71,12 +73,7 @@ def test_open_save_and_diagnose_legacy_case(legacy_project, tmp_path):
 
 def test_resolved_synthetic_case_supports_analysis_scenarios_and_report(legacy_project):
     project = legacy_project
-    # Hipótesis del ejercicio: los dos giros de C tienen carriles exclusivos y se
-    # capturaron estos intervalos mostrados. El caso de entrada queda sin cambios.
-    groups = list(project.lane_groups)
-    groups[2] = replace(groups[2], lanes=1, lane_indices=(1,))
-    project = replace(project, lane_groups=groups)
-    assert calculate_intersection(project).total_entering_volume_veh_h == 7580
+    assert calculate_intersection(project).conditional
     assert timeline(prepare_project(project)) is None
     project.phases = [
         PhaseInput(1, 49, 3, 1), PhaseInput(2, 31, 3, 1), PhaseInput(3, 28, 3, 1),
@@ -86,13 +83,21 @@ def test_resolved_synthetic_case_supports_analysis_scenarios_and_report(legacy_p
     result = calculate_intersection(project)
     assert "recepción indeterminada" in " ".join(result.warnings)
     assert "bloqueo entre colas" in " ".join(result.warnings)
-    scenarios = optimize(project, SearchSettings(
+    with pytest.raises(ValueError, match="bloqueo"):
+        optimize(project, SearchSettings(method="Akçelik · búsqueda directa"))
+    report = general_latex(project)
+    assert "Carriles compartidos" in report
+    assert "recepción indeterminada" in report
+    assert "cotas por fase" in report
+    # Variante hipotética con carriles exclusivos sólo para separar las fases de B y D.
+    groups = list(project.lane_groups)
+    groups[0] = replace(groups[0], lanes=2, lane_indices=(2, 3))
+    groups[1] = replace(groups[1], lanes=2, lane_indices=(1, 2))
+    exclusive_phases = replace(project, lane_groups=groups)
+    scenarios = optimize(exclusive_phases, SearchSettings(
         method="Akçelik · búsqueda directa", fixed_cycle=True, max_cycle=120,
     ))
     assert evaluate_scenario(scenarios[0]).total_entering_volume_veh_h == 7580
-    report = general_latex(replace(project, scenarios=scenarios))
-    assert "Carriles compartidos" in report
-    assert "recepción indeterminada" in report
 
 
 def test_convergence_checks_one_lane_and_modeled_reception(legacy_project):

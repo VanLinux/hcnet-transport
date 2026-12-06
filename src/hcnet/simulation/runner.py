@@ -178,7 +178,10 @@ def simulate(
         "sumo": version,
         "geometry": geometry,
         "options": asdict(options),
-        "demand": [{**asdict(route), "lanes": list(route.lanes)} for route in network.routes],
+        "demand": [
+            {**asdict(route), "lanes": list(route.lanes), "fractions": list(route.fractions)}
+            for route in network.routes
+        ],
         "fleet": [asdict(v) for v in fleet],
         "lanes": list(map(list, network.lanes.values())),
         "program": {

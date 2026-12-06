@@ -4,7 +4,13 @@ from itertools import permutations
 import pytest
 
 from hcnet.domain.calculations import CalculationError, calculate_intersection
-from hcnet.domain.models import IntersectionProject, LaneGroupInput, MovementInput, PhaseInput
+from hcnet.domain.models import (
+    IntersectionProject,
+    LaneAllocation,
+    LaneGroupInput,
+    MovementInput,
+    PhaseInput,
+)
 from hcnet.domain.reporting import general_latex
 from hcnet.domain.sample import demonstration_project
 from hcnet.domain.scenarios import (
@@ -88,6 +94,9 @@ def test_reassignment_lock_seed_roundtrip_and_pareto(tmp_path):
             lane_indices=(index,), signal_phase=1 if index < 3 else 2,
             movements=(MovementInput("B", demand),),
         ))
+    project.lane_allocations = {
+        g.identifier: {"B": LaneAllocation(confirmed_split=True)} for g in project.lane_groups
+    }
     settings = SearchSettings(method=METHODS[2], regroup=True, locked_groups=("1",), max_cycle=120,
                               seed=42, population=12, generations=15)
     scenarios = optimize(project, settings)

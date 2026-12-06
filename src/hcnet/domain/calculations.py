@@ -10,6 +10,7 @@ from __future__ import annotations
 from math import ceil, isfinite, sqrt
 
 from hcnet.domain.calibration import empirical_multiplier
+from hcnet.domain.lane_distribution import distribute_lanes, lane_rates, physical_groups
 from hcnet.domain.models import (
     AdjustmentFactors,
     IntersectionProject,
@@ -19,6 +20,7 @@ from hcnet.domain.models import (
     SignalOptimizationResult,
     SignalPhaseResult,
 )
+from hcnet.domain.physical_service import evaluate_physical_lanes
 from hcnet.domain.signals import prepare_project
 from hcnet.domain.validation import validate_project
 
@@ -96,6 +98,7 @@ def calculate_lane_group(
     group: LaneGroupInput,
     *,
     delay_model: str = "HCNet",
+    saturation_override: float | None = None,
 ) -> LaneGroupResult:
     """Calcula capacidad, grado de saturación y demora de un grupo."""
 
@@ -105,7 +108,10 @@ def calculate_lane_group(
     demand = group.volume_veh_h / group.peak_hour_factor
     factors = adjustment_factors(group)
 
-    saturation_flow = group.base_saturation_flow_pc_h_ln * group.lanes * factors.product
+    saturation_flow = (
+        group.base_saturation_flow_pc_h_ln * group.lanes * factors.product
+        if saturation_override is None else saturation_override
+    )
     capacity = saturation_flow * green_ratio
     if capacity <= 0 or not isfinite(capacity):
         raise CalculationError([f"{group.label}: la capacidad calculada no es válida."])
@@ -200,40 +206,67 @@ def calculate_intersection(
     if errors:
         raise CalculationError(errors)
 
+    selected = physical_groups(project)
+    try:
+        distribution = distribute_lanes(project, lane_rates(project))
+        shared_results, lanes, movements = evaluate_physical_lanes(
+            project, distribution, selected, delay_model,
+        )
+    except (ValueError, ArithmeticError) as exc:
+        raise CalculationError([str(exc)]) from exc
     results = tuple(
-        calculate_lane_group(project, group, delay_model=delay_model)
+        shared_results[group.identifier] if group.identifier in shared_results
+        else calculate_lane_group(project, group, delay_model=delay_model)
         for group in project.lane_groups
     )
     total_volume = sum(group.volume_veh_h for group in project.lane_groups)
     total_demand = sum(result.demand_flow_rate_veh_h for result in results)
-    if total_demand > 0:
-        weighted_delay = (
-            sum(result.control_delay_s_veh * result.demand_flow_rate_veh_h for result in results)
-            / total_demand
-        )
-        weighted_travel_time = (
-            sum(result.travel_time_s * result.demand_flow_rate_veh_h for result in results)
-            / total_demand
-        )
-    else:
-        weighted_delay = 0.0
-        weighted_travel_time = 0.0
+    conditional = any(lane.conditional for lane in lanes)
 
-    critical = max(results, key=lambda result: result.degree_of_saturation)
+    def weighted(attr: str) -> float | None:
+        if conditional:
+            return None
+        return sum(getattr(r, attr) * r.demand_flow_rate_veh_h
+                   for r in results) / total_demand if total_demand else 0.0
+
+    weighted_delay = weighted("control_delay_s_veh")
+    criticals = [(r.degree_of_saturation, r.label) for r in results if not r.uses_physical_lanes]
+    criticals.extend(
+        (r.saturation, f"{r.origin} · carril {r.lane} · fase {r.phase}") for r in lanes
+    )
+    degree, critical = max(criticals, key=lambda r: r[0])
+    queues = [r.queue_95_m for r in results if not r.uses_physical_lanes]
+    queues.extend(r.queue_95_m for r in lanes)
+
     warnings = [issue.display(project) for issue in issues if issue.severity == "warning"]
     for result in results:
         warnings.extend(f"{result.label}: {message}" for message in result.warnings)
-
+    if selected:
+        warnings.append(
+            "La capacidad de un carril compartido se asigna por carga de servicio. "
+            "Los cupos de grupo y las colas atribuidas se interpretan por separado."
+        )
+    if any(r.saturation > 1 for r in lanes):
+        warnings.append("Hay carriles físicos sobresaturados (X > 1). Se conserva toda la demanda.")
+    if conditional:
+        warnings.append(
+            "Cota optimista sin bloqueo por fase. Los vehículos en cabeza de cola pueden impedir "
+            "la descarga de otros giros. Sin LOS, demora, viaje ni cola agregados. "
+            "Usa SUMO con un programa completo y contrasta sus resultados con aforos."
+        )
     return IntersectionResult(
         lane_groups=results,
         total_entering_volume_veh_h=total_volume,
         weighted_control_delay_s_veh=weighted_delay,
-        level_of_service=level_of_service(weighted_delay),
-        critical_degree_of_saturation=critical.degree_of_saturation,
-        critical_lane_group=critical.label,
-        maximum_queue_95_m=max(result.queue_95_m for result in results),
-        weighted_travel_time_s=weighted_travel_time,
+        level_of_service=level_of_service(weighted_delay) if weighted_delay is not None else "—",
+        critical_degree_of_saturation=degree,
+        critical_lane_group=critical,
+        maximum_queue_95_m=None if conditional else max(queues, default=0),
+        weighted_travel_time_s=weighted("travel_time_s"),
         warnings=tuple(dict.fromkeys(warnings)),
+        physical_lanes=lanes,
+        lane_distribution=distribution,
+        movement_service=movements,
     )
 
 
@@ -268,8 +301,17 @@ def optimize_signal_timing(project: IntersectionProject) -> SignalOptimizationRe
             ["Amarillo + todo rojo no puede exceder el tiempo perdido por fase."]
         )
 
+    baseline = calculate_intersection(project)
+    if baseline.conditional:
+        raise CalculationError([
+            "Webster requiere un modelo de bloqueo para carriles compartidos entre fases. "
+            "Evalúa el bloqueo con SUMO y ajusta el plan como escenario."
+        ])
+    physical_ids = {r.identifier for r in baseline.lane_groups if r.uses_physical_lanes}
     phase_ratios: dict[int, list[float]] = {}
     for group in project.lane_groups:
+        if group.identifier in physical_ids:
+            continue
         if group.signal_phase < 1:
             raise CalculationError([f"{group.label}: la fase debe ser mayor o igual que 1."])
         demand = group.volume_veh_h / group.peak_hour_factor
@@ -281,6 +323,11 @@ def optimize_signal_timing(project: IntersectionProject) -> SignalOptimizationRe
         if saturation <= 0:
             raise CalculationError([f"{group.label}: el flujo de saturación no es válido."])
         phase_ratios.setdefault(group.signal_phase, []).append(demand / saturation)
+
+    for lane in baseline.physical_lanes:
+        phase_ratios.setdefault(lane.phase, []).append(
+            lane.saturation * lane.green_s / project.cycle_length_s
+        )
 
     critical = {phase: max(values) for phase, values in phase_ratios.items()}
     total_ratio = sum(critical.values())

@@ -1,7 +1,7 @@
 """Traduce una intersección aislada de HCNet a archivos de SUMO."""
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import combinations
 from math import cos, floor, isclose, radians, sin
 from pathlib import Path
@@ -9,6 +9,7 @@ from random import Random
 from xml.etree import ElementTree as ET
 
 from hcnet.domain.calculations import calculate_intersection
+from hcnet.domain.lane_distribution import distribute_lanes, lane_rates
 from hcnet.domain.models import IntersectionProject, MovementInput, SignalOptimizationResult
 from hcnet.domain.signals import (
     phase_diagnostics,
@@ -26,6 +27,7 @@ class Route:
     lanes: tuple[int, ...]
     rate: float
     heavy_share: float
+    fractions: tuple[float, ...] = ()
 
 
 @dataclass(slots=True)
@@ -34,6 +36,7 @@ class Network:
     routes: list[Route]
     links: dict[tuple[str, str, int], tuple[int, str]]
     lanes: dict[str, tuple[str, int, float]]
+    link_indices: dict[tuple[str, str, int], int] = field(default_factory=dict)
 
 
 def write_xml(path: Path, root: ET.Element) -> None:
@@ -67,6 +70,9 @@ def simulation_program(project: IntersectionProject) -> tuple[
 
 def write_network(project: IntersectionProject, directory: Path) -> Network:
     project, program = simulation_program(project)
+    allocation = defaultdict(dict)
+    for row in distribute_lanes(project, lane_rates(project)):
+        allocation[row.group_id, row.destination][row.lane] = row.fraction
     branches = project.active_branches
     if any(
         abs((a.azimuth - b.azimuth + 180) % 360 - 180) < 10 for a, b in combinations(branches, 2)
@@ -134,6 +140,9 @@ def write_network(project: IntersectionProject, directory: Path) -> Network:
                 )
             lanes[f"i{code}_{lane - 1}"] = (branch.code, lane, length)
 
+        if not groups:
+            # Una entrada sin movimientos debe quedar sin giros inferidos por netconvert.
+            ET.SubElement(turns, "connection", {"from": f"i{code}"})
         for group in groups:
             movements = [m for m in group.movements if m.enabled]
             if not movements:
@@ -155,6 +164,8 @@ def write_network(project: IntersectionProject, directory: Path) -> Network:
                     group.lane_indices,
                     move.volume / move.phf,
                     move.heavy_percent / 100,
+                    tuple(allocation[group.identifier, move.destination][i]
+                          for i in group.lane_indices),
                 )
                 routes.append(route)
                 for lane in route.lanes:
@@ -200,6 +211,7 @@ def install_program(path: Path, network: Network) -> None:
         if key not in network.links or index in indexed:
             raise ValueError("SUMO generó conexiones semafóricas distintas de los movimientos.")
         indexed[index] = network.links[key]
+        network.link_indices[key] = index
         found.add(key)
     if found != set(network.links) or set(indexed) != set(range(len(indexed))):
         raise ValueError("SUMO no conservó todas las conexiones semafóricas solicitadas.")
@@ -266,11 +278,25 @@ def write_demand(
         heavy = [True] * round(count * route.heavy_share)
         heavy += [False] * (count - len(heavy))
         rng.shuffle(heavy)
-        for j, is_heavy in enumerate(heavy):
+        uniform = 1 / len(route.lanes)
+        if not route.fractions or all(isclose(p, uniform, abs_tol=1e-9)
+                                      for p in route.fractions):
+            departures = [route.lanes[j % len(route.lanes)] for j in range(count)]
+        else:
+            expected_lanes = [count * fraction for fraction in route.fractions]
+            lane_counts = [floor(value) for value in expected_lanes]
+            lane_order = sorted(range(len(lane_counts)),
+                                key=lambda j: lane_counts[j] - expected_lanes[j])
+            for j in lane_order[:count - sum(lane_counts)]:
+                lane_counts[j] += 1
+            departures = [lane for lane, amount in zip(route.lanes, lane_counts, strict=True)
+                          for _ in range(amount)]
+            rng.shuffle(departures)
+        for j, (is_heavy, lane) in enumerate(zip(heavy, departures, strict=True)):
             types, weights = zip(*categories["pesado" if is_heavy else "ligero"], strict=True)
             type_id = rng.choices(types, weights, k=1)[0]
             depart = (j + rng.random()) * total / count
-            vehicles.append((depart, route_id, type_id, route.lanes[j % len(route.lanes)] - 1))
+            vehicles.append((depart, route_id, type_id, lane - 1))
     for i, (depart, route_id, type_id, lane) in enumerate(sorted(vehicles)):
         ET.SubElement(
             root,

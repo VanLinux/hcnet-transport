@@ -83,6 +83,7 @@ def export_results_csv(
         "fturn",
         "producto_factores",
         "multiplicador_empirico",
+        "tipo_resultado",
     ]
 
     with destination.open("w", encoding="utf-8-sig", newline="") as handle:
@@ -107,7 +108,12 @@ def export_results_csv(
                     "demora_incremental_d2_s_veh": _number(row.incremental_delay_s_veh),
                     "demora_cola_inicial_d3_s_veh": _number(row.initial_queue_delay_s_veh),
                     "demora_control_s_veh": _number(row.control_delay_s_veh),
-                    "nivel_servicio": row.level_of_service,
+                    "nivel_servicio": row.level_of_service if row.level_of_service != "—" else "",
+                    "tipo_resultado": (
+                        "Cota sin bloqueo" if row.uses_physical_lanes and
+                        row.control_delay_s_veh is None else
+                        "Capacidad atribuida" if row.uses_physical_lanes else "Grupo"
+                    ),
                     "llegadas_en_rojo_veh_ciclo": _number(row.red_arrivals_veh_cycle),
                     "demanda_residual_veh": _number(row.residual_demand_veh),
                     "cola_media_veh": _number(row.average_queue_veh),
@@ -192,5 +198,5 @@ def _atomic_write_text(destination: Path, content: str) -> Path:
     return destination
 
 
-def _number(value: float, digits: int = 2) -> str:
-    return f"{value:.{digits}f}"
+def _number(value: float | None, digits: int = 2) -> str:
+    return "" if value is None else f"{value:.{digits}f}"
