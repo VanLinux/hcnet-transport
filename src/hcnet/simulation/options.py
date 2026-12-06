@@ -111,7 +111,7 @@ def scenario_choices(
                 label = record.get("scenario_label", "Escenario")
                 choices.append(
                     (
-                        f"Histórico · {label} · {key[:6]}",
+                        f"Histórico · {label} · {key[-6:] if '-' in key else key[:6]}",
                         key,
                         IntersectionProject.from_dict(record["snapshot"]),
                     )

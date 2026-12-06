@@ -197,6 +197,8 @@ def calculate_intersection(
 ) -> IntersectionResult:
     """Valida y calcula todos los grupos y el agregado de la intersección."""
 
+    recorded = {g.identifier: g.effective_green_s for g in project.lane_groups}
+    legacy_phases = {p.number for p in project.phases if p.effective_source == "legacy"}
     try:
         project = prepare_project(project)
     except ValueError as exc:
@@ -239,6 +241,17 @@ def calculate_intersection(
     queues.extend(r.queue_95_m for r in lanes)
 
     warnings = [issue.display(project) for issue in issues if issue.severity == "warning"]
+    ambiguous = sorted({
+        g.signal_phase for g in project.lane_groups
+        if g.signal_phase in legacy_phases
+        and abs(g.effective_green_s - recorded[g.identifier]) > 0.011
+    })
+    if ambiguous:
+        phases = ", ".join(map(str, ambiguous))
+        warnings.append(
+            f"Fases {phases}: se conservó el supuesto heredado g = G. "
+            "Confirma la interpretación en Semaforización."
+        )
     for result in results:
         warnings.extend(f"{result.label}: {message}" for message in result.warnings)
     if selected:
@@ -292,6 +305,13 @@ def optimize_signal_timing(project: IntersectionProject) -> SignalOptimizationRe
         raise CalculationError(
             [f"El método de optimización '{project.optimization_method}' no está implementado."]
         )
+    if project.phases:
+        from hcnet.domain.scenarios import SearchSettings, optimize
+
+        try:
+            return optimize(project, SearchSettings(method="Webster"))[0].plan
+        except ValueError as exc:
+            raise CalculationError(str(exc).splitlines()) from exc
     if project.signal_lost_time_s <= 0:
         raise CalculationError(["El tiempo perdido por fase debe ser positivo."])
     if project.yellow_time_s < 0 or project.all_red_time_s < 0:
@@ -343,13 +363,17 @@ def optimize_signal_timing(project: IntersectionProject) -> SignalOptimizationRe
     phase_count = len(phase_numbers)
     total_lost = phase_count * project.signal_lost_time_s
     webster_cycle = (1.5 * total_lost + 5.0) / (1.0 - total_ratio)
-    minimum_cycle = phase_count * (project.minimum_green_s + project.signal_lost_time_s)
+    clearance = project.yellow_time_s + project.all_red_time_s
+    minimum_effective = max(0.001, project.minimum_green_s + clearance - project.signal_lost_time_s)
+    minimum_cycle = phase_count * (minimum_effective + project.signal_lost_time_s)
+    if minimum_cycle > 180:
+        raise CalculationError(["Los verdes mínimos y despejes superan el ciclo máximo de 180 s."])
     cycle = float(ceil(_clamp(max(webster_cycle, minimum_cycle), 40.0, 180.0)))
     effective_green = cycle - total_lost
     greens = _allocate_greens(
         [critical[phase] for phase in phase_numbers],
         effective_green,
-        project.minimum_green_s,
+        minimum_effective,
     )
 
     phases: list[SignalPhaseResult] = []
@@ -362,11 +386,16 @@ def optimize_signal_timing(project: IntersectionProject) -> SignalOptimizationRe
             SignalPhaseResult(
                 phase_number=phase_number,
                 critical_flow_ratio=ratio,
-                green_s=green,
+                green_s=green + project.signal_lost_time_s - (
+                    project.yellow_time_s + project.all_red_time_s
+                ),
                 yellow_s=project.yellow_time_s,
                 all_red_s=project.all_red_time_s,
                 start_s=start,
                 end_s=end,
+                effective_green_s=green,
+                effective_source="loss",
+                lost_time_s=project.signal_lost_time_s,
             )
         )
         start = end
@@ -389,14 +418,17 @@ def optimize_signal_timing(project: IntersectionProject) -> SignalOptimizationRe
     )
 
 
-def _allocate_greens(weights: list[float], total: float, minimum: float) -> list[float]:
-    """Distribuye verde proporcionalmente respetando un mínimo por fase."""
-
+def _allocate_greens(
+    weights: list[float], total: float, minimum: float | list[float],
+) -> list[float]:
+    """Distribuye verde proporcionalmente respetando mínimos por fase."""
     if not weights:
         return []
-    if total < len(weights) * minimum:
-        return [total / len(weights)] * len(weights)
-
+    floors = [minimum] * len(weights) if isinstance(minimum, float | int) else minimum
+    if total < sum(floors):
+        if sum(floors) - total < 1e-8:
+            return list(floors)
+        raise ValueError("El tiempo de servicio no alcanza para los verdes mínimos.")
     allocations = [0.0] * len(weights)
     remaining = set(range(len(weights)))
     remaining_total = total
@@ -410,13 +442,13 @@ def _allocate_greens(weights: list[float], total: float, minimum: float) -> list
             )
             for index in remaining
         }
-        below = {index for index, value in shares.items() if value < minimum}
+        below = {index for index, value in shares.items() if value < floors[index]}
         if not below:
             for index, value in shares.items():
                 allocations[index] = value
             break
         for index in below:
-            allocations[index] = minimum
-        remaining_total -= minimum * len(below)
+            allocations[index] = floors[index]
+        remaining_total -= sum(floors[i] for i in below)
         remaining -= below
     return allocations

@@ -61,7 +61,13 @@ from hcnet.domain.reporting import calculation_trace_html
 from hcnet.domain.roundabout import calculate_roundabout
 from hcnet.domain.sample import demonstration_project
 from hcnet.domain.scenarios import SearchSettings, baseline_snapshot, optimize
-from hcnet.domain.signals import aggregate_demand, prepare_project, timeline
+from hcnet.domain.signals import (
+    aggregate_demand,
+    effective_time,
+    prepare_project,
+    program_status,
+    timeline,
+)
 from hcnet.domain.transit import (
     TransitCalculationError,
     TransitLineInput,
@@ -81,6 +87,7 @@ from hcnet.io.project import (
     save_project,
 )
 from hcnet.ui.charts import IntersectionSketch, SaturationChart, SignalTimingDiagram
+from hcnet.ui.diagnostics import log_exception, show_diagnostic
 from hcnet.ui.dialogs import LaneGroupDialog, SignalHeadDialog, confirm_head_changes
 from hcnet.ui.roundabout_engineering import RoundaboutEngineering
 from hcnet.ui.roundabout_tab import RoundaboutTab
@@ -912,6 +919,9 @@ class MainWindow(QMainWindow):
         self.optimization_summary.setObjectName("pageSubtitle")
         self.optimization_summary.setWordWrap(True)
         diagram_layout.addWidget(self.optimization_summary)
+        self.define_program_button = QPushButton("Definir programa semafórico")
+        self.define_program_button.clicked.connect(self._focus_phase_editor)
+        diagram_layout.addWidget(self.define_program_button)
         self.timing_diagram = SignalTimingDiagram()
         time_controls = QHBoxLayout()
         self.cycles = QSpinBox()
@@ -933,8 +943,14 @@ class MainWindow(QMainWindow):
         diagram_layout.addWidget(self.timing_diagram)
         layout.addWidget(diagram_box)
         scroll.setWidget(page)
+        self.signal_scroll = scroll
         outer_layout.addWidget(scroll)
         return outer
+
+    def _focus_phase_editor(self) -> None:
+        self.tabs.setCurrentWidget(self.signals_tab)
+        self.signal_scroll.ensureWidgetVisible(self.phase_editor, 0, 20)
+        self.phase_editor.focus_editor()
 
     def _open_studies(self) -> None:
         if self.study_dialog is not None:
@@ -944,8 +960,16 @@ class MainWindow(QMainWindow):
         self.project = self._project_from_ui()
         try:
             dialog = IntersectionStudies(self.project, self)
-        except (ValueError, TypeError, KeyError) as exc:
+        except ValueError as exc:
             QMessageBox.warning(self, "No se pudo abrir el estudio", str(exc))
+            return
+        except (TypeError, KeyError, RuntimeError, ArithmeticError, AttributeError) as exc:
+            details = log_exception("Apertura de estudios de intersección", exc)
+            show_diagnostic(
+                self, "No se pudo abrir el estudio",
+                "HCNet encontró un error. Consulta el diagnóstico en los detalles técnicos.",
+                details,
+            )
             return
         self.study_dialog = dialog
         dialog.changed.connect(self._mark_document_dirty)
@@ -1279,14 +1303,18 @@ class MainWindow(QMainWindow):
             except ValueError:
                 effective = None
             volume = effective.volume_veh_h if effective is not None else 0.0
-            green = next((p.green for p in self.project.phases if p.number == group.signal_phase),
-                         group.effective_green_s)
+            phase = next((p for p in self.project.phases if p.number == group.signal_phase), None)
+            try:
+                green = (effective_time(phase, self.project.signal_lost_time_s)
+                         if phase else group.effective_green_s)
+            except ValueError:
+                green = None
             values = [
                 f"{group.origin_branch} → {'/'.join(group.destination_branches)}",
                 ", ".join(str(item) for item in group.lane_indices),
                 str(group.signal_phase),
                 f"{volume:,.1f}",
-                f"{green:.2f}",
+                metric(green, 2),
                 f"{group.peak_hour_factor:.3f}",
                 f"{group.base_saturation_flow_pc_h_ln:,.0f}",
                 f"{group.free_flow_speed_kmh:.1f}",
@@ -1557,18 +1585,20 @@ class MainWindow(QMainWindow):
         self.sketch.set_project(project)
         self.live_sketch.set_project(project)
         self._reset_cycle()
+        status = program_status(project)
         try:
-            prepared = prepare_project(project)
+            prepared = prepare_project(project, analytical=False)
             self.displayed_timeline = timeline(prepared)
         except ValueError as exc:
             self.displayed_timeline = None
-            self.optimization_summary.setText(str(exc))
-        else:
-            self.optimization_summary.setText(
-                self.displayed_timeline.method if self.displayed_timeline
-                else "Sin secuencia completa. Captura los intervalos mostrados para simular."
-            )
+            if str(exc) not in status:
+                status += "\n" + str(exc)
+        self.optimization_summary.setText(status)
+        self.define_program_button.setText(
+            "Editar programa semafórico" if project.phases else "Definir programa semafórico"
+        )
         self.play_button.setEnabled(self.displayed_timeline is not None)
+        self.play_reset.setEnabled(self.displayed_timeline is not None)
         self.timing_diagram.set_data(project, self.displayed_timeline)
 
     def _play_cycle(self) -> None:

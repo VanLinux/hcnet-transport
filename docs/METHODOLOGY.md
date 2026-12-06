@@ -11,6 +11,13 @@ La estructura se alinea con el marco analítico de intersecciones semaforizadas 
 con HCS: faltan tratamientos que dependen de la geometría, control, interacción entre
 movimientos, llegadas coordinadas y colas iniciales.
 
+## Programa real y servicio efectivo
+
+El cierre de ciclo se basa en verde real, amarillo y todo rojo. La capacidad y la demora
+usan el verde efectivo asociado a la fase. Consulta la
+[guía del programa semafórico](PROGRAMA_Y_ESTUDIOS.md) para la formulación, captura
+y migración a partir de proyectos legados.
+
 ## Carriles compartidos en intersecciones
 
 La [guía de carriles compartidos](CARRILES_COMPARTIDOS.md) describe la conservación

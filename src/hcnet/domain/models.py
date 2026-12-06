@@ -12,7 +12,7 @@ from hcnet.domain.calibration import EmpiricalFactor, FieldCalibration
 from hcnet.domain.roundabout import RoundaboutInput
 from hcnet.domain.transit import TransitLineInput
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 AZIMUTHS = dict(zip(
     ("Norte", "Noreste", "Oriente", "Sureste", "Sur", "Suroeste", "Poniente", "Noroeste"),
     range(0, 360, 45), strict=True,
@@ -50,6 +50,13 @@ class PhaseInput:
     green: float
     yellow: float
     all_red: float
+    effective_source: str = "legacy"
+    effective_value: float | None = None
+    lost_time: float | None = None
+
+    @property
+    def duration(self) -> float:
+        return self.green + self.yellow + self.all_red
 
 
 @dataclass(slots=True)
@@ -396,12 +403,24 @@ class IntersectionProject:
             roundabout=RoundaboutInput.from_dict(raw_roundabout),
             calculated_modules=tuple(raw_calculations),
             signal_optimization=SignalOptimizationResult.from_dict(raw_optimization),
-            phases=[PhaseInput(**phase) for phase in raw_phases],
+            phases=[_parse_phase(phase) for phase in raw_phases],
             scenarios=scenarios,
             lane_allocations=allocations,
             branch_count=branch_count,
             **{key: value for key, value in clean_project.items() if key != "branch_count"},
         )
+
+
+def _parse_phase(raw: Any) -> PhaseInput:
+    try:
+        return PhaseInput(
+            int(raw["number"]), float(raw["green"]), float(raw["yellow"]), float(raw["all_red"]),
+            str(raw.get("effective_source", "legacy")),
+            None if raw.get("effective_value") is None else float(raw["effective_value"]),
+            None if raw.get("lost_time") is None else float(raw["lost_time"]),
+        )
+    except (KeyError, AttributeError, TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("La fase semafórica guardada está incompleta.") from exc
 
 
 def _parse_lane_allocations(raw: Any) -> dict[str, dict[str, LaneAllocation]]:
@@ -652,6 +671,9 @@ class SignalPhaseResult:
     all_red_s: float
     start_s: float
     end_s: float
+    effective_green_s: float | None = None
+    effective_source: str = "legacy"
+    lost_time_s: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

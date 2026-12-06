@@ -1,3 +1,4 @@
+import json
 from dataclasses import replace
 
 import pytest
@@ -146,3 +147,143 @@ def test_missing_or_inactive_origin_is_not_assigned_another_access():
     project = IntersectionProject.from_dict(payload)
     with pytest.raises(CalculationError, match="ramal de origen Z no está activo"):
         calculate_intersection(project)
+
+
+def _complete_three_phase_program(project, *, confirm_loss=False):
+    project.minimum_green_s = 12
+    project.phases = [
+        PhaseInput(i, green, 3, 1, "loss" if confirm_loss else "legacy",
+                   lost_time=5 if confirm_loss else None)
+        for i, green in enumerate((49, 31, 28), 1)
+    ]
+    return project
+
+
+def test_phase_migration_keeps_capture_and_requires_confirmation(legacy_project, tmp_path):
+    from hcnet.domain.scenarios import baseline_key
+
+    _complete_three_phase_program(legacy_project)
+    raw = json.loads(json.dumps(legacy_project.to_dict()))
+    raw["schema_version"] = 9
+    for phase in raw["project"]["phases"]:
+        for key in ("effective_source", "effective_value", "lost_time"):
+            del phase[key]
+    project = IntersectionProject.from_dict(raw)
+    assert [g.effective_green_s for g in project.lane_groups] == [48, 48, 30, 30, 27, 27, 27]
+    assert [p.effective_source for p in project.phases] == ["legacy"] * 3
+    assert [p.effective_green_s for p in timeline(project).phases] == [49, 31, 28]
+    assert "supuesto heredado g = G" in " ".join(calculate_intersection(project).warnings)
+    initial_key = baseline_key(project)
+    original = project.to_dict()
+    _complete_three_phase_program(project, confirm_loss=True)
+    assert baseline_key(project) != initial_key
+    assert project.to_dict()["project"]["lane_groups"] == original["project"]["lane_groups"]
+    assert load_project(save_project(project, tmp_path / "esquema-10.hcnet")) == project
+
+
+def test_real_and_effective_greens_select_their_consumers(legacy_project):
+    project = _complete_three_phase_program(legacy_project, confirm_loss=True)
+    physical = timeline(project)
+    prepared = prepare_project(project)
+    result = calculate_intersection(project)
+    assert [p.green_s for p in physical.phases] == [49, 31, 28]
+    assert [p.effective_green_s for p in physical.phases] == [48, 30, 27]
+    assert [p.end_s for p in physical.phases] == [53, 88, 120]
+    assert {g.effective_green_s for g in prepared.lane_groups} == {48, 30, 27}
+    assert all(lane.green_s == 30 for lane in result.physical_lanes if lane.origin == "C")
+    assert {g.effective_green_s for g in simulation_program(project)[0].lane_groups} == {49, 31, 28}
+    assert result.total_entering_volume_veh_h == 7580
+    assert result.conditional and result.maximum_queue_95_m is None
+    assert "recepción indeterminada" in " ".join(result.warnings)
+    with pytest.raises(ValueError, match="bloqueo"):
+        optimize(project, SearchSettings())
+
+
+def test_missing_surplus_phase_diagnostics_and_draft(legacy_project):
+    from hcnet.domain.signals import program_status
+
+    project = legacy_project
+    assert "Fases pendientes: 1, 2, 3" in program_status(project)
+    assert calculate_intersection(project).total_entering_volume_veh_h == 7580
+    with pytest.raises(ValueError, match="programa completo"):
+        simulation_program(project)
+    for greens, balance, diagnosis in (
+        ((48, 30, 27), "+3.00", "faltan 3 s"),
+        ((50, 32, 29), "-3.00", "sobran 3 s"),
+    ):
+        project.phases = [PhaseInput(n, g, 3, 1) for n, g in enumerate(greens, 1)]
+        assert balance in program_status(project)
+        assert diagnosis in program_status(project)
+        assert timeline(project) is None
+        with pytest.raises(ValueError, match=diagnosis):
+            simulation_program(project)
+    project.phases = [PhaseInput(1, 49, 0, 1)]
+    assert "amarillo positivo" in program_status(project)
+    assert "Movimientos sin fase definida" in program_status(project)
+    assert "Semáforos sin fase definida" in program_status(project)
+
+
+def test_sumo_can_use_real_program_without_valid_analytic_input(legacy_project):
+    project = _complete_three_phase_program(legacy_project, confirm_loss=True)
+    project.phases[0] = replace(project.phases[0], effective_source="measured", effective_value=0)
+    with pytest.raises(CalculationError, match="efectivo"):
+        calculate_intersection(project)
+    assert simulation_program(project)[1].phases[0].green_s == 49
+    project.lane_groups[0].approach_length_m += 10
+    with pytest.raises(ValueError, match="longitud común"):
+        simulation_program(project)
+
+
+def test_separate_greens_in_optimized_alternative(legacy_project):
+    project = _complete_three_phase_program(legacy_project, confirm_loss=True)
+    project.lane_groups[0] = replace(project.lane_groups[0], lanes=2, lane_indices=(2, 3))
+    project.lane_groups[1] = replace(project.lane_groups[1], lanes=2, lane_indices=(1, 2))
+    original = project.to_dict()
+    alternative = optimize(project, SearchSettings(
+        method="Akçelik · búsqueda directa", fixed_cycle=True, max_cycle=120,
+    ))[0]
+    assert project.to_dict() == original
+    assert alternative.plan.phases[-1].end_s == pytest.approx(120)
+    for phase in alternative.plan.phases:
+        assert phase.green_s >= project.minimum_green_s
+        assert phase.effective_green_s == pytest.approx(phase.green_s - 1)
+        assert phase.effective_source == "loss"
+    assert evaluate_scenario(alternative).total_entering_volume_veh_h == 7580
+
+
+def test_real_sumo_study_report_and_archived_run(legacy_project, tmp_path):
+    from threading import Event
+
+    from hcnet.domain.scenarios import baseline_key, baseline_snapshot
+    from hcnet.io.project import export_study_tex
+    from hcnet.simulation.options import DEFAULT_FLEET, SimulationOptions, locate_sumo
+    from hcnet.simulation.results import unpack
+    from hcnet.simulation.runner import simulate
+
+    binaries = locate_sumo()
+    if not binaries:
+        pytest.skip("requiere SUMO y netconvert")
+    project = _complete_three_phase_program(legacy_project, confirm_loss=True)
+    observation = simulate(
+        project, SimulationOptions(duration=360, warmup=60, runs=1, seed=42),
+        DEFAULT_FLEET, binaries, Event(),
+    )
+    run = observation["runs"][0]
+    expected = sum(row["rate"] for row in observation["demand"]) * 420 / 3600
+    assert run["planned"] == round(expected)
+    assert 0 < run["arrived"] < run["planned"]
+    assert run["metrics"]["Posible bloqueo en cabeza de cola, carril·s"] > 0
+    assert len(unpack(run["signal_series"])) == 360
+    assert [p["green_s"] for p in observation["program"]["phases"]] == [49, 31, 28]
+    assert [p["effective_green_s"] for p in observation["program"]["phases"]] == [48, 30, 27]
+    key = baseline_key(project)
+    project.studies[key] = {"simulation": observation, "snapshot": baseline_snapshot(project)}
+    # El informe de una corrida guardada sigue disponible tras cambiar el programa vigente.
+    project.phases = []
+    result = export_study_tex(project, key, tmp_path / "estudio.tex").read_text()
+    assert "Resultados de microsimulación SUMO" in result
+    assert "no hay estimación analítica disponible" in result
+    assert "Posible bloqueo" in result
+    assert str(run["planned"]) in result
+    saved = save_project(project, tmp_path / "corrida.hcnet")
+    assert load_project(saved).studies == project.studies

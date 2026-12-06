@@ -73,8 +73,9 @@ class QueueView(QWidget):
                 [f"Corrida {i + 1} · semilla {r['seed']}" for i, r in enumerate(record["runs"])]
             )
         self.run.blockSignals(False)
-        for item in (self.clock, self.run, self.by_lane, self.play, self.reset):
+        for item in (self.clock, self.run, self.play, self.reset):
             item.setEnabled(record is not None)
+        self.by_lane.setEnabled(True)
         self._load_run()
 
     def _load_run(self, *_args) -> None:
@@ -89,7 +90,7 @@ class QueueView(QWidget):
             self.clock.setRange(start, start + len(self.queue) - 1)
             self.clock.setValue(start)
         else:
-            self.queue, self.stopped = [], []
+            self.queue, self.stopped, self.signals, self.enqueued = [], [], [], []
         self._draw_frame()
 
     def _reset(self) -> None:
@@ -183,18 +184,49 @@ class QueueView(QWidget):
         except ValueError as exc:
             self.summary.setText(str(exc))
             return
-        lengths = defaultdict(float)
-        notes = []
+        per_branch = defaultdict(dict)
+        for lane in result.physical_lanes:
+            rows = per_branch[lane.origin]
+            previous = rows.get(lane.lane)
+            value = lane.queue_95_m
+            if previous:
+                value = None if value is None or previous[0] is None else max(value, previous[0])
+            rows[lane.lane] = (value, lane.storage_m, f"carril {lane.lane}")
         for group, row in zip(prepared.lane_groups, result.lane_groups, strict=True):
-            branch = group.origin_branch
-            lengths[branch] = max(lengths[branch], row.queue_95_m)
-            fraction = row.queue_95_m / group.approach_length_m
-            key = (branch, None)
-            self.sketch.queue_bands[key] = max(self.sketch.queue_bands.get(key, 0), fraction)
-            if fraction > 1:
-                notes.append(f"{group.label}: P95 supera el almacenamiento.")
-        self.summary.setText(
-            "\n".join(
-                [f"Ramal {branch}: {value:.1f} m" for branch, value in lengths.items()] + notes
-            )
-        )
+            if row.uses_physical_lanes:
+                continue
+            lane = group.lane_indices[0] if len(group.lane_indices) == 1 else group.identifier
+            label = f"carril {lane}" if isinstance(lane, int) else group.label
+            per_branch[group.origin_branch][lane] = (row.queue_95_m, group.approach_length_m, label)
+
+        lines = []
+        has_unknown = False
+        for branch in prepared.active_branches:
+            rows = per_branch[branch.code]
+            known = [value for value, _, _ in rows.values() if value is not None]
+            incomplete = any(value is None for value, _, _ in rows.values())
+            has_unknown |= incomplete
+            if not rows:
+                lines.append(f"Ramal {branch.code}: sin movimientos analizados.")
+                continue
+            if incomplete:
+                lines.append(f"Ramal {branch.code}: cola del ramal completo no estimable.")
+            else:
+                lines.append(f"Ramal {branch.code}: {max(known):.1f} m.")
+            if self.by_lane.isChecked() or incomplete:
+                for lane, (value, storage, label) in rows.items():
+                    text = "no estimable" if value is None else f"{value:.1f} m"
+                    lines.append(f"  {label}: {text}.")
+                    if self.by_lane.isChecked() and isinstance(lane, int) and value is not None:
+                        self.sketch.queue_bands[branch.code, lane] = value / storage
+            if not incomplete and not self.by_lane.isChecked():
+                self.sketch.queue_bands[branch.code, None] = max(
+                    value / storage for value, storage, _ in rows.values()
+                )
+            lines.extend(f"{branch.code}, {label}: P95 supera el almacenamiento."
+                         for value, storage, label in rows.values()
+                         if value is not None and value > storage)
+        if has_unknown:
+            lines.insert(0, "Cola no estimable analíticamente: existen carriles compartidos entre "
+                         "fases. Ejecuta SUMO para evaluar el bloqueo entre movimientos.")
+        self.summary.setText("\n".join(lines))

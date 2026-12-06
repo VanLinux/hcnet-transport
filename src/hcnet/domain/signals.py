@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from itertools import combinations
-from math import isclose, isfinite
+from math import isfinite
 
 from hcnet.domain.models import (
     IntersectionProject,
@@ -262,7 +262,105 @@ def synchronize_heads(
     return heads
 
 
-def prepare_project(project: IntersectionProject) -> IntersectionProject:
+CYCLE_TOLERANCE_S = 0.011
+EFFECTIVE_SOURCES = {
+    "legacy": "Supuesto heredado (g = G)",
+    "loss": "Calculado con la pérdida efectiva",
+    "measured": "Medido o calibrado",
+    "declared": "Efectivo declarado",
+}
+
+
+def effective_time(phase: PhaseInput, default_loss: float) -> float:
+    """Obtiene g con la procedencia de la fase, respetando sus intervalos reales."""
+    if phase.effective_source == "legacy":
+        return phase.green
+    if phase.effective_source == "loss":
+        loss = default_loss if phase.lost_time is None else phase.lost_time
+        if not isfinite(loss) or not 0 <= loss < phase.duration:
+            raise ValueError(f"Fase {phase.number}: revisa la pérdida efectiva l.")
+        return phase.duration - loss
+    value = phase.effective_value
+    if (
+        phase.effective_source not in {"measured", "declared"}
+        or value is None or not isfinite(value) or not 0 < value <= phase.duration
+    ):
+        raise ValueError(f"Fase {phase.number}: el verde efectivo g debe estar en (0, G + Y + R].")
+    return value
+
+
+def recorded_greens(project: IntersectionProject, number: int) -> tuple[float, ...]:
+    return tuple(sorted({
+        g.effective_green_s for g in project.lane_groups
+        if active_group(g) and g.signal_phase == number
+        and isfinite(g.effective_green_s) and g.effective_green_s > 0
+    }))
+
+
+def program_issues(project: IntersectionProject) -> list[str]:
+    """Diagnóstico de los intervalos configurados y sus asignaciones."""
+    issues = []
+    numbers = {p.number for p in project.phases}
+    if not numbers:
+        issues.append("Define los intervalos reales en Semaforización.")
+    if len(numbers) != len(project.phases):
+        issues.append("Los números de fase deben ser únicos.")
+    if not isfinite(project.cycle_length_s) or project.cycle_length_s <= 0:
+        issues.append("Captura un ciclo válido y mayor que cero.")
+    for phase in project.phases:
+        if (
+            phase.number < 1
+            or not all(isfinite(t) for t in (phase.green, phase.yellow, phase.all_red))
+            or phase.green <= 0 or phase.green < project.minimum_green_s
+            or phase.yellow <= 0 or phase.all_red < 0
+        ):
+            issues.append(
+                f"Fase {phase.number}: revisa identificador, verde mínimo, "
+                "amarillo positivo y todo rojo no negativo."
+            )
+    if numbers:
+        duration = sum(p.duration for p in project.phases)
+        if isfinite(duration) and isfinite(project.cycle_length_s):
+            difference = project.cycle_length_s - duration
+            if abs(difference) > CYCLE_TOLERANCE_S:
+                label = "faltan" if difference > 0 else "sobran"
+                issues.append(
+                    f"La suma de verde, amarillo y todo rojo es {duration:g} s de "
+                    f"{project.cycle_length_s:g} s; {label} {abs(difference):g} s "
+                    "para coincidir con el ciclo."
+                )
+    groups = [g for g in project.lane_groups if active_group(g)]
+    pending = sorted({item.signal_phase for item in [*groups, *project.signal_heads]
+                      if item.signal_phase > 0 and item.signal_phase not in numbers})
+    if pending:
+        issues.append("Fases pendientes: " + ", ".join(map(str, pending)) + ".")
+    movements = [g.label for g in groups if g.signal_phase not in numbers]
+    if movements:
+        issues.append("Movimientos sin fase definida: " + "; ".join(movements) + ".")
+    heads = [h.name for h in project.signal_heads if h.signal_phase not in numbers]
+    if heads:
+        issues.append("Semáforos sin fase definida: " + "; ".join(heads) + ".")
+    return issues
+
+
+def program_status(project: IntersectionProject) -> str:
+    total = sum(p.duration for p in project.phases)
+    difference = project.cycle_length_s - total
+    issues = program_issues(project)
+    state = "Incompleto o inválido" if issues else "Ciclo válido"
+    head_notes = [h.name for h in project.signal_heads if not h.controlled_group_ids]
+    if head_notes:
+        issues.append("Semáforos sin movimientos asociados: " + "; ".join(head_notes) + ".")
+    summary = (
+        f"Ciclo {project.cycle_length_s:g} s · Intervalos {total:g} s · "
+        f"Saldo {difference:+.2f} s (ciclo − intervalos) · {state}"
+    )
+    return "\n".join([summary, *issues])
+
+
+def prepare_project(
+    project: IntersectionProject, *, analytical: bool = True,
+) -> IntersectionProject:
     groups = []
     for source in project.lane_groups:
         group = aggregate_demand(source)
@@ -291,35 +389,17 @@ def prepare_project(project: IntersectionProject) -> IntersectionProject:
     )
     normalized = replace(project, lane_groups=groups, signal_heads=heads)
     if project.phases:
-        if len(phases) != len(project.phases):
-            raise ValueError("Los números de fase de la secuencia deben ser únicos.")
-        for phase in project.phases:
-            if (
-                phase.number < 1
-                or not all(isfinite(t) for t in (phase.green, phase.yellow, phase.all_red))
-                or phase.green <= 0
-                or phase.green < project.minimum_green_s
-                or phase.yellow <= 0
-                or phase.all_red < 0
-            ):
-                raise ValueError(
-                    f"Fase {phase.number}: revisa el identificador, el verde mínimo, "
-                    "el amarillo positivo y el todo rojo no negativo."
-                )
-        duration = sum(p.green + p.yellow + p.all_red for p in project.phases)
-        if not isclose(duration, project.cycle_length_s, abs_tol=0.011, rel_tol=0):
-            raise ValueError(
-                f"La suma de verde, amarillo y todo rojo ({duration:g} s) debe coincidir "
-                f"con el ciclo ({project.cycle_length_s:g} s)."
-            )
-        missing = [g.label for g in groups if g.signal_phase not in phases]
-        if missing:
-            raise ValueError("Asigna una fase definida a: " + ", ".join(missing))
+        issues = program_issues(normalized)
+        if issues:
+            raise ValueError("\n".join(issues))
+        greens = {
+            number: effective_time(phase, project.signal_lost_time_s) if analytical
+            else phase.green
+            for number, phase in phases.items()
+        }
         normalized = replace(
             normalized,
-            lane_groups=[
-                replace(g, effective_green_s=phases[g.signal_phase].green) for g in groups
-            ],
+            lane_groups=[replace(g, effective_green_s=greens[g.signal_phase]) for g in groups],
         )
     head_errors = [
         f"{head.name}. {problem}"
@@ -340,51 +420,25 @@ def prepare_project(project: IntersectionProject) -> IntersectionProject:
 
 
 def timeline(project: IntersectionProject) -> SignalOptimizationResult | None:
-    if not project.phases:
-        # Solo se infiere la secuencia si los datos previos describen íntegramente el ciclo.
-        greens: dict[int, set[float]] = {}
-        for group in project.lane_groups:
-            greens.setdefault(group.signal_phase, set()).add(group.effective_green_s)
-        if not greens or any(len(values) != 1 for values in greens.values()):
-            return None
-        yellow = project.yellow_time_s
-        red = project.all_red_time_s
-        phases = [
-            PhaseInput(number, next(iter(values)), yellow, red)
-            for number, values in sorted(greens.items())
-        ]
-        if (
-            yellow <= 0
-            or red < 0
-            or any(p.number < 1 or p.green <= 0 for p in phases)
-            or not isclose(yellow + red, project.signal_lost_time_s, abs_tol=0.011)
-            or not isclose(
-                sum(p.green + yellow + red for p in phases), project.cycle_length_s, abs_tol=0.011
-            )
-        ):
-            return None
-    else:
-        phases = project.phases
-    if not project.cycle_length_s > 0:
+    if program_issues(project):
         return None
     rows = []
     start = 0.0
-    for phase in phases:
-        end = start + phase.green + phase.yellow + phase.all_red
+    for phase in project.phases:
+        end = start + phase.duration
+        try:
+            effective = effective_time(phase, project.signal_lost_time_s)
+        except ValueError:
+            effective = None
         rows.append(
             SignalPhaseResult(
-                phase.number,
-                0,
-                phase.green,
-                phase.yellow,
-                phase.all_red,
-                start,
-                end,
+                phase.number, 0, phase.green, phase.yellow, phase.all_red, start, end,
+                effective_green_s=effective, effective_source=phase.effective_source,
+                lost_time_s=phase.duration - effective if effective is not None else None,
             )
         )
         start = end
-    label = "Condiciones actuales" if project.phases else "Secuencia inferida · verificar en campo"
-    return SignalOptimizationResult(label, project.cycle_length_s, 0, tuple(rows))
+    return SignalOptimizationResult("Condiciones actuales", project.cycle_length_s, 0, tuple(rows))
 
 
 def signal_rows(

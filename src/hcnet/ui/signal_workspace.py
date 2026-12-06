@@ -12,7 +12,6 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
-    QDoubleSpinBox,
     QFormLayout,
     QFrame,
     QGridLayout,
@@ -33,7 +32,7 @@ from PySide6.QtWidgets import (
 )
 
 from hcnet.domain.calculations import calculate_intersection
-from hcnet.domain.models import IntersectionProject, IntersectionResult, PhaseInput
+from hcnet.domain.models import IntersectionProject, IntersectionResult
 from hcnet.domain.scenarios import (
     METHODS,
     OBJECTIVES,
@@ -42,9 +41,19 @@ from hcnet.domain.scenarios import (
     evaluate_scenario,
     scenario_project,
 )
-from hcnet.domain.signals import prepare_project, shared_lanes, timeline
+from hcnet.domain.signals import (
+    EFFECTIVE_SOURCES,
+    active_group,
+    effective_time,
+    phase_diagnostics,
+    prepare_project,
+    program_status,
+    shared_lanes,
+    timeline,
+)
 from hcnet.ui.charts import IntersectionSketch, SignalTimingDiagram
 from hcnet.ui.dialogs import confirm_head_changes
+from hcnet.ui.phase_dialogs import PhaseFields
 
 
 def _scroll(page: QWidget) -> QScrollArea:
@@ -69,14 +78,23 @@ class PhaseEditor(QWidget):
         layout = QVBoxLayout(self)
         header = QHBoxLayout()
         header.addWidget(QLabel("Secuencia de fases"), 1)
-        header.addWidget(_button("Añadir fase", lambda: self._edit(None)))
+        self.add_phase = _button("Añadir fase", lambda: self._edit(None))
+        header.addWidget(self.add_phase)
         header.addWidget(_button("Importar programa existente", self._import))
         layout.addLayout(header)
+        self.status = QLabel()
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
         self.cards = QGridLayout()
         layout.addLayout(self.cards)
 
+    def focus_editor(self) -> None:
+        self.add_phase.setFocus()
+
     def refresh(self, project: IntersectionProject) -> None:
         self.project = project
+        diagnostics = [message for _, message in phase_diagnostics(project)]
+        self.status.setText("\n".join([program_status(project), *diagnostics]))
         while self.cards.count():
             item = self.cards.takeAt(0)
             item.widget().deleteLater()
@@ -90,8 +108,16 @@ class PhaseEditor(QWidget):
             sketch.active_phase = phase.number
             box.addWidget(sketch)
             box.addWidget(
-                QLabel(f"Verde {phase.green:g} · Amar. {phase.yellow:g} · Rojo {phase.all_red:g} s")
+                QLabel(f"G {phase.green:g} · Y {phase.yellow:g} · R {phase.all_red:g} s")
             )
+            try:
+                effective = effective_time(phase, project.signal_lost_time_s)
+                caption = f"g {effective:g} s · {EFFECTIVE_SOURCES[phase.effective_source]}"
+            except ValueError as exc:
+                caption = str(exc)
+            effective_label = QLabel(caption)
+            effective_label.setWordWrap(True)
+            box.addWidget(effective_label)
             controls = QHBoxLayout()
             for text, action in (
                 ("Editar", lambda _=False, i=index: self._edit(i)),
@@ -103,92 +129,104 @@ class PhaseEditor(QWidget):
             box.addLayout(controls)
             self.cards.addWidget(frame, index // 2, index % 2)
 
+    def _pending(self) -> list[int]:
+        numbers = {p.number for p in self.project.phases}
+        assigned = {g.signal_phase for g in self.project.lane_groups if active_group(g)}
+        assigned.update(h.signal_phase for h in self.project.signal_heads)
+        return sorted(n for n in assigned - numbers if n > 0)
+
     def _import(self) -> None:
-        if self.project.phases:
-            QMessageBox.information(self, "Programa existente", "Ya hay fases configuradas.")
-            return
-        plan = timeline(self.project)
-        if plan is None:
-            QMessageBox.information(
-                self,
-                "Programa incompleto",
-                "Los verdes existentes no describen un ciclo completo. Captura las fases.",
-            )
-            return
-        proposal = "\n".join(
-            f"Fase {p.phase_number}. Verde {p.green_s:g} s, amarillo {p.yellow_s:g} s "
-            f"y todo rojo {p.all_red_s:g} s."
-            for p in plan.phases
+        project = self.project
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Revisar programa existente")
+        layout = QVBoxLayout(dialog)
+        summary = QLabel()
+        summary.setWordWrap(True)
+        layout.addWidget(summary)
+        panel = QWidget()
+        grid = QVBoxLayout(panel)
+        fields = [PhaseFields(project, p.number, p) for p in project.phases]
+        fields.extend(PhaseFields(project, n) for n in self._pending())
+        if not fields:
+            grid.addWidget(QLabel("Asigna movimientos o utiliza Añadir fase para comenzar."))
+        for field in fields:
+            grid.addWidget(field)
+        layout.addWidget(_scroll(panel), 1)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Apply | QDialogButtonBox.StandardButton.Cancel
         )
-        if QMessageBox.question(
-            self, "Revisar la secuencia inferida",
-            proposal + "\n\n¿Coincide con la secuencia y los tiempos observados?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        ) != QMessageBox.StandardButton.Yes:
-            return
-        self.project.phases[:] = [
-            PhaseInput(p.phase_number, p.green_s, p.yellow_s, p.all_red_s) for p in plan.phases
-        ]
-        self.changed.emit()
+        apply = buttons.button(QDialogButtonBox.StandardButton.Apply)
+        apply.setText("Aplicar intervalos revisados")
+        apply.clicked.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+
+        def update() -> None:
+            draft = replace(project, phases=[field.value() for field in fields])
+            summary.setText(program_status(draft))
+            apply.setEnabled(bool(fields) and not any(field.issue() for field in fields))
+
+        for field in fields:
+            field.changed.connect(update)
+        update()
+        dialog.resize(690, min(720, self.screen().availableGeometry().height() - 50))
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            project.phases[:] = [field.value() for field in fields]
+            self.changed.emit()
 
     def _edit(self, index: int | None) -> None:
         project = self.project
-        if index is None:
-            number = next(
-                (i for i in range(1, 17) if all(p.number != i for p in project.phases)), None
-            )
-            if number is None:
-                return
-            phase = PhaseInput(
-                number,
-                project.minimum_green_s,
-                project.yellow_time_s,
-                project.all_red_time_s,
-            )
-        else:
-            phase = project.phases[index]
+        phase = project.phases[index] if index is not None else None
+        existing = {p.number for p in project.phases}
+        next_available = next((n for n in range(1, 17) if n not in existing), None)
+        number = phase.number if phase else next(iter(self._pending()), next_available)
+        if number is None:
+            return
         dialog = QDialog(self)
-        dialog.setWindowTitle(f"Fase {phase.number}")
+        dialog.setWindowTitle(f"Editar fase {number}")
         layout = QVBoxLayout(dialog)
-        form = QFormLayout()
-        fields = []
-        for name, value, limit in (
-            ("Verde (s)", phase.green, 600),
-            ("Amarillo (s)", phase.yellow, 30),
-            ("Todo rojo (s)", phase.all_red, 30),
-        ):
-            field = QDoubleSpinBox()
-            field.setRange(0, limit)
-            field.setValue(value)
-            form.addRow(name, field)
-            fields.append(field)
-        layout.addLayout(form)
+        phase_fields = PhaseFields(project, number, phase)
+        layout.addWidget(phase_fields)
+        counter = QLabel()
+        counter.setWordWrap(True)
+        layout.addWidget(counter)
         selection = QListWidget()
         selection.setSelectionMode(QAbstractItemView.SelectionMode.MultiSelection)
         for group in project.lane_groups:
             item = QListWidgetItem(f"{group.label} · F{group.signal_phase}")
             selection.addItem(item)
-            item.setSelected(group.signal_phase == phase.number)
+            item.setSelected(group.signal_phase == number)
         layout.addWidget(QLabel("Grupos de carriles que reciben verde"))
         layout.addWidget(selection)
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
         )
+        accept = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        accept.setText("Confirmar intervalos")
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
+
+        def draft() -> list:
+            phases = list(project.phases)
+            if index is None:
+                phases.append(phase_fields.value())
+            else:
+                phases[index] = phase_fields.value()
+            return phases
+
+        def update() -> None:
+            counter.setText(program_status(replace(project, phases=draft())))
+            accept.setEnabled(not phase_fields.issue())
+
+        phase_fields.changed.connect(update)
+        update()
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
-        new_phase = PhaseInput(phase.number, *(field.value() for field in fields))
-        phases = list(project.phases)
-        if index is None:
-            phases.append(new_phase)
-        else:
-            phases[index] = new_phase
+        phases = draft()
         groups = [
-            replace(group, signal_phase=phase.number) if selection.item(row).isSelected()
-            else replace(group, signal_phase=0) if group.signal_phase == phase.number
+            replace(group, signal_phase=number) if selection.item(row).isSelected()
+            else replace(group, signal_phase=0) if group.signal_phase == number
             else group
             for row, group in enumerate(project.lane_groups)
         ]
