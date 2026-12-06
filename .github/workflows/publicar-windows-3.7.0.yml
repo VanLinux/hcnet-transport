@@ -1,0 +1,56 @@
+name: Publicar HCNet Transport 3.7.0 verificado
+
+on:
+  push:
+    branches: [publicacion-windows-v3.7.0]
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      SOURCE_SHA: 0ceb9207fc1f2b63be0671ed310191e4c00458a2
+      TEST_RUN: '47597779109'
+      INSTALLER_RUN: '47597779113'
+    steps:
+      - name: Confirmar pruebas, compilación y origen del instalador
+        shell: bash
+        run: |
+          set -euo pipefail
+          for run in "$TEST_RUN" "$INSTALLER_RUN"; do
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" \
+              --jq '[.head_sha, .head_branch, .conclusion] | @tsv' |
+              awk -v sha="$SOURCE_SHA" '$1==sha && $2=="main" && $3=="success"{ok=1} END{exit !ok}'
+          done
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$INSTALLER_RUN/jobs" \
+            --jq '.jobs[] | select(.name == "verify" and .conclusion == "success") | .id' |
+            awk 'NF{ok=1} END{exit !ok}'
+      - name: Descargar y publicar instalador permanente
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          gh run download "$INSTALLER_RUN" -R "$GITHUB_REPOSITORY" --name hcnet-installer
+          file=HCNet_Transport_3.7.0_Windows11_x64.exe
+          mv HCNet-Setup.exe "$file"
+          test "$(head -c 2 "$file")" = MZ
+          digest="$(sha256sum "$file" | cut -d ' ' -f 1)"
+          cat > notas.md <<'NOTES'
+          HCNet Transport 3.7.0 incorpora el análisis de carriles compartidos en intersecciones semaforizadas.
+
+          - Reparto automático equilibrado, uniforme o manual por movimiento y carril. La demanda observada y la demanda ajustada se conservan.
+          - Capacidad, saturación y colas por carril físico. Los carriles que operan en fases distintas muestran cotas de capacidad sin bloqueo y se evalúan con SUMO para estudiar la interacción.
+          - Proporciones fijas al comparar escenarios, matriz para LaTeX y guardado en esquema 9 con lectura de proyectos anteriores.
+          - El instalador para Windows x64 incluye SUMO 1.28.0 y el icono de HCNet.
+
+          [Guía de carriles compartidos](https://github.com/VanLinux/hcnet-transport/blob/v3.7.0/docs/CARRILES_COMPARTIDOS.md)
+          NOTES
+          printf '\nSHA-256 del instalador: %s\n' "$digest" >> notas.md
+          gh release create v3.7.0 "$file" -R "$GITHUB_REPOSITORY" --target "$SOURCE_SHA" \
+            --title "HCNet Transport 3.7.0" --notes-file notas.md --draft
+          gh release edit v3.7.0 -R "$GITHUB_REPOSITORY" --draft=false --latest
