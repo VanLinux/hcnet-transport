@@ -17,7 +17,14 @@ from hcnet.domain.models import (
 )
 from hcnet.domain.roundabout import ArmResult, RoundaboutArm, calculate_roundabout
 from hcnet.domain.scenarios import baseline_key, evaluate_scenario, scenario_project
-from hcnet.domain.signals import prepare_project, shared_lanes, signal_rows, timeline
+from hcnet.domain.signals import (
+    EFFECTIVE_SOURCES,
+    prepare_project,
+    program_issues,
+    shared_lanes,
+    signal_rows,
+    timeline,
+)
 from hcnet.domain.transit import calculate_transit_line
 from hcnet.simulation.options import POLLUTANTS, scenario_choices
 from hcnet.simulation.results import unpack
@@ -464,7 +471,7 @@ def _timeline_latex(
     project: IntersectionProject, program: SignalOptimizationResult | None,
 ) -> str:
     if program is None:
-        return "Los datos originales no describen un ciclo temporal completo."
+        return _latex_escape(" ".join(program_issues(project)))
     headings = signal_rows(project, program)
     chunks = []
     phases = {p.phase_number: p for p in program.phases}
@@ -499,7 +506,20 @@ def _timeline_latex(
             figure.append(rf"\put({x:g},0){{\scriptsize {second:.1f}}}")
         figure.append(r"\end{picture}\par")
         chunks.append("\n".join(figure))
-    return "\n".join(chunks) + "\n" + (
+    timing = _study_table(
+        ("Fase", "G (s)", "Y (s)", "R (s)", "g (s)", "l (s)", "Procedencia"),
+        [
+            (p.phase_number, _metric(p.green_s, 2), _metric(p.yellow_s, 2),
+             _metric(p.all_red_s, 2),
+             _metric(p.green_s if p.effective_source == "legacy" else p.effective_green_s, 2),
+             _metric(p.yellow_s + p.all_red_s if p.effective_source == "legacy"
+                     else p.lost_time_s, 2),
+             EFFECTIVE_SOURCES.get(p.effective_source, "Sin confirmar"))
+            for p in program.phases
+        ],
+        width="1.2cm",
+    )
+    return "\n".join(chunks) + "\n" + timing + "\n" + (
         r"Tiempo (s). \textcolor{green!55!black}{Verde}, "
         r"\textcolor{yellow!80!orange}{amarillo}, \textcolor{red!75!black}{rojo}, "
         r"\textcolor{red!35!black}{todo rojo de la fase}.\par"
@@ -515,7 +535,7 @@ def _phase_figures(
     for phase in program.phases:
         figures.append("\n".join([
             r"\begin{minipage}{0.48\linewidth}\centering",
-            rf"\small Fase {phase.phase_number} · Verde {phase.green_s:.2f} s\par",
+            rf"\small Fase {phase.phase_number} · Verde real G {phase.green_s:.2f} s\par",
             _geometry_latex(project, phase.phase_number),
             r"\end{minipage}",
         ]))
@@ -610,7 +630,7 @@ def _alternatives_latex(project: IntersectionProject, original: IntersectionResu
             f"límite {controls['generations']} y paciencia {controls['patience']}. "
             f"Reasignación: {'sí' if controls['regroup'] else 'no'}. "
             f"Ciclo fijo: {'sí' if controls['fixed_cycle'] else 'no'}.",
-            "Intervalos verde/amarillo/todo rojo: " + phases + r"\par",
+            "Intervalos de verde real/amarillo/todo rojo: " + phases + r"\par",
             r"\begin{tabular}{lrrrr}\toprule",
             r"Indicador & Actual & Alternativa & Cambio & Cambio (\%) \\ \midrule",
             *rows, r"\bottomrule\end{tabular}\par",
@@ -992,15 +1012,22 @@ def _study_bars(values: list[tuple[str, float]], unit: str) -> str:
     return "\n".join([r"\begin{longtable}{p{5.4cm}lr}", *rows, r"\end{longtable}"])
 
 
-def _studies_latex(project: IntersectionProject) -> str:
+def studies_latex(project: IntersectionProject, key: str) -> str:
+    content = _studies_latex(project, selected_key=key)
+    if not content:
+        raise ValueError("El escenario seleccionado no tiene resultados de estudio.")
+    return _module_latex(project, "Estudios de intersección", content)
+
+
+def _studies_latex(project: IntersectionProject, *, selected_key: str | None = None) -> str:
     if not project.studies:
         return ""
     sections = []
-    choices = scenario_choices(project)
+    choices = scenario_choices(project, include_archived=True)
     original = project.studies.get(choices[0][1], {})
     for label, key, config in choices:
         record = project.studies.get(key)
-        if not record:
+        if not record or (selected_key is not None and selected_key != key):
             continue
         sections.append(rf"\subsection{{{_latex_escape(label)}}}")
         simulated = record.get("simulation")
@@ -1061,19 +1088,25 @@ def _studies_latex(project: IntersectionProject) -> str:
 
 
 def _simulation_latex(project: IntersectionProject, sim: dict) -> list[str]:
-    from hcnet.domain.calculations import calculate_intersection
+    from hcnet.domain.calculations import CalculationError, calculate_intersection
 
     options, first = sim["options"], sim["runs"][0]
-    analytic = calculate_intersection(project)
-    comparisons = {
-        "Demora SUMO (timeLoss), s": analytic.weighted_control_delay_s_veh,
-        "Duración de viaje, s": analytic.weighted_travel_time_s,
-        "Cola P95 · extensión máxima instantánea, m": analytic.maximum_queue_95_m,
-    }
+    comparisons = {}
+    try:
+        analytic = calculate_intersection(project)
+    except CalculationError:
+        pass
+    else:
+        comparisons = {
+            "Demora SUMO (timeLoss), s": analytic.weighted_control_delay_s_veh,
+            "Duración de viaje, s": analytic.weighted_travel_time_s,
+            "Cola P95 · extensión máxima instantánea, m": analytic.maximum_queue_95_m,
+        }
     rows = []
     for name, values in sim["metrics"].items():
         ci = values["ci95"]
-        rows.append((name, f"{comparisons[name]:.3g}" if name in comparisons else "—",
+        analytic_value = comparisons.get(name)
+        rows.append((name, f"{analytic_value:.3g}" if analytic_value is not None else "—",
                      f"{values['mean']:.3g}", f"{values['sd']:.3g}" if values["sd"] is not None
                      else "—", f"[{ci[0]:.3g}, {ci[1]:.3g}]" if ci else "—"))
     run_rows = [(r["seed"], r["planned"], r["departed"], r["arrived"],
@@ -1089,7 +1122,8 @@ def _simulation_latex(project: IntersectionProject, sim: dict) -> list[str]:
         f"cambio de carril estratégico {options['strategic']}.",
         "HCNet estima demora de control y cola P95. SUMO registra timeLoss y duración "
         "de viajes completos en la red modelada, incluida la salida. La cola del cruce "
-        "es la máxima extensión entre sus carriles por segundo. Las definiciones difieren.",
+        "es la máxima extensión entre sus carriles por segundo. "
+        "Un guion indica que no hay estimación analítica disponible.",
         _study_table(("Indicador", "HCNet", "SUMO", "DE", "IC 95 %"), rows),
         _study_table(("Semilla", "Programados", "Insertados", "Arribos", "Medidos"), run_rows),
         r"\subsubsection{Colas por ramal y carril · primera corrida}",

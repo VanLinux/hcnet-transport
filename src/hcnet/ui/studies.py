@@ -1,7 +1,9 @@
 """Estudios opcionales de una intersección y control de la ejecución en segundo plano."""
 
 from dataclasses import asdict, replace
+from pathlib import Path
 from threading import Event
+from uuid import uuid4
 from xml.etree.ElementTree import ParseError
 
 from PySide6.QtCore import QSettings, Qt, QThread, Signal
@@ -32,6 +34,7 @@ from hcnet.domain.calculations import calculate_intersection
 from hcnet.domain.emissions import IDLE_POLLUTANTS, emission_difference, estimate_idle
 from hcnet.domain.models import IntersectionProject
 from hcnet.domain.scenarios import baseline_snapshot
+from hcnet.io.project import export_study_tex
 from hcnet.simulation.network import simulation_program
 from hcnet.simulation.options import (
     DEFAULT_FLEET,
@@ -43,7 +46,8 @@ from hcnet.simulation.options import (
     validate_fleet,
 )
 from hcnet.simulation.results import unpack
-from hcnet.simulation.runner import SimulationCancelled, simulate
+from hcnet.simulation.runner import SimulationCancelled, SimulationProcessError, simulate
+from hcnet.ui.diagnostics import log_exception, show_diagnostic
 from hcnet.ui.queue_view import QueueView
 from hcnet.ui.study_charts import StudyChart
 from hcnet.ui.styles import simulation_icon
@@ -95,7 +99,7 @@ def show_number(value) -> str:  # noqa: ANN001
 class SimulationWorker(QThread):
     progress = Signal(int, int)
     completed = Signal(object)
-    failed = Signal(str)
+    failed = Signal(str, str)
     cancelled = Signal()
 
     def __init__(self, project, options, fleet, binaries, parent) -> None:  # noqa: ANN001
@@ -108,8 +112,24 @@ class SimulationWorker(QThread):
             result = simulate(*self.arguments, self.cancel, self.progress.emit)
         except SimulationCancelled:
             self.cancelled.emit()
-        except (ValueError, OSError, RuntimeError, KeyError, ArithmeticError, ParseError) as exc:
-            self.failed.emit(str(exc))
+        except SimulationProcessError as exc:
+            self.failed.emit(
+                "SUMO o netconvert terminaron con un error. Revisa los detalles.", str(exc),
+            )
+        except ValueError as exc:
+            self.failed.emit(str(exc), "")
+        except OSError as exc:
+            self.failed.emit(
+                "No se pudo ejecutar SUMO o leer sus archivos. Revisa el motor seleccionado.",
+                log_exception("Acceso al motor SUMO", exc),
+            )
+        except (
+            RuntimeError, KeyError, ArithmeticError, ParseError, TypeError, AttributeError,
+        ) as exc:
+            self.failed.emit(
+                "HCNet encontró un error al procesar la microsimulación.",
+                log_exception("Trabajador de microsimulación SUMO", exc),
+            )
         else:
             self.completed.emit(result)
 
@@ -196,6 +216,8 @@ class IntersectionStudies(QDialog):
         buttons.addWidget(self.run_button)
         buttons.addWidget(self.cancel_button)
         buttons.addWidget(button("Comportamiento vehicular…", self._behavior))
+        self.export_button = button("Exportar estudio LaTeX…", self._export_study)
+        buttons.addWidget(self.export_button)
         layout.addLayout(buttons)
         self.operational = table(["Indicador", "HCNet", "SUMO · media", "DE", "IC 95 %"])
         layout.addWidget(self.operational, 1)
@@ -367,6 +389,9 @@ class IntersectionStudies(QDialog):
             return
 
     def _estimate(self) -> None:
+        if self.choices[self.scenario.currentIndex()][0].startswith("Histórico ·"):
+            QMessageBox.information(self, "Estudio archivado", "Selecciona un escenario vigente.")
+            return
         popup = QDialog(self)
         popup.setWindowTitle("Estimación de emisiones en ralentí")
         form = QFormLayout(popup)
@@ -403,7 +428,11 @@ class IntersectionStudies(QDialog):
             return
         self.settings.setValue("sumo_executable", self.executable.text().strip())
         found = locate_sumo(self.executable.text().strip())
-        _, _, scenario = self.choices[self.scenario.currentIndex()]
+        label, _, scenario = self.choices[self.scenario.currentIndex()]
+        if label.startswith("Histórico ·"):
+            self.run_button.setEnabled(False)
+            self.status.setText("Corrida archivada. Selecciona un escenario vigente para ejecutar.")
+            return
         problem = ""
         try:
             simulation_program(scenario)
@@ -462,7 +491,23 @@ class IntersectionStudies(QDialog):
         self.capture_note.show()
 
     def _completed(self, record: dict) -> None:
-        self._study_slot(self.active_choice, record["scenario_key"])["simulation"] = record
+        key = record["scenario_key"]
+        previous = self.project.studies.get(key, {})
+        if "simulation" in previous:
+            label, _, scenario = self.choices[self.active_choice]
+            archived_key = f"{key[:6]}-{uuid4().hex[:12]}"
+            archived = {
+                "snapshot": previous.get("snapshot", baseline_snapshot(scenario)),
+                "scenario_label": previous.get("scenario_label", label),
+                "simulation": previous["simulation"],
+            }
+            self.project.studies[archived_key] = archived
+            caption = f"Histórico · {archived['scenario_label']} · {archived_key[-6:]}"
+            self.choices.append((
+                caption, archived_key, IntersectionProject.from_dict(archived["snapshot"]),
+            ))
+            self.scenario.addItem(caption)
+        self._study_slot(self.active_choice, key)["simulation"] = record
         self.changed.emit()
         self._refresh()
         self.status.setText(f"Experimento terminado · {len(record['runs'])} corridas.")
@@ -476,10 +521,13 @@ class IntersectionStudies(QDialog):
     def _cancelled(self) -> None:
         self.status.setText("Microsimulación cancelada.")
 
-    def _failed(self, error: str) -> None:
+    def _failed(self, error: str, details: str) -> None:
         self.status.setText("La microsimulación terminó con un error.")
         if not self.cancel_close:
-            QMessageBox.warning(self, "Error de microsimulación", error)
+            if details:
+                show_diagnostic(self, "Error de microsimulación", error, details)
+            else:
+                QMessageBox.warning(self, "Error de microsimulación", error)
 
     def _finished(self) -> None:
         if self.worker:
@@ -501,10 +549,25 @@ class IntersectionStudies(QDialog):
         else:
             super().reject()
 
+    def _export_study(self) -> None:
+        _, key, _ = self.choices[self.scenario.currentIndex()]
+        filename, _ = QFileDialog.getSaveFileName(
+            self, "Guardar estudio", "estudio_interseccion.tex", "LaTeX (*.tex)",
+        )
+        if not filename:
+            return
+        try:
+            export_study_tex(self.project, key, Path(filename).with_suffix(".tex"))
+        except (ValueError, OSError) as exc:
+            QMessageBox.warning(self, "No se pudo exportar el estudio", str(exc))
+        else:
+            self.status.setText("Estudio exportado a LaTeX.")
+
     def _refresh(self, *_args) -> None:
         _, key, scenario = self.choices[self.scenario.currentIndex()]
         self.record = self.project.studies.get(key, {})
         sim = self.record.get("simulation")
+        self.export_button.setEnabled(bool(sim or self.record.get("idle")))
         self.queues.set_study(scenario, sim)
         self._show_metrics(scenario, sim)
         self._refresh_environment()
@@ -536,6 +599,11 @@ class IntersectionStudies(QDialog):
                 ]
             )
         fill(self.operational, rows)
+        self.run_note.setText(
+            "— indica un resultado no disponible. HCNet estima demora de control y cola P95. "
+            "SUMO mide timeLoss y viajes completos dentro de la red modelada. "
+            "En carriles compartidos entre fases, consulta SUMO para evaluar el bloqueo."
+        )
         runs = sim["runs"] if sim else []
         fill(
             self.run_table,

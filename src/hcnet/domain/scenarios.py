@@ -71,6 +71,12 @@ def baseline_snapshot(project: IntersectionProject) -> dict:
         del snapshot[key]
     if not snapshot["lane_allocations"]:
         del snapshot["lane_allocations"]
+    for phase in snapshot["phases"]:
+        if phase["effective_source"] == "legacy":
+            del phase["effective_source"]
+        for key in ("effective_value", "lost_time"):
+            if phase[key] is None:
+                del phase[key]
     for group in snapshot["lane_groups"]:
         if not group["empirical_factors"]:
             del group["empirical_factors"]
@@ -150,8 +156,16 @@ def apply_plan(
     assignment: dict[str, int],
 ) -> IntersectionProject:
     base = prepare_project(base)
-    phases = [PhaseInput(p.phase_number, p.green_s, p.yellow_s, p.all_red_s) for p in plan.phases]
-    green = {p.number: p.green for p in phases}
+    phases = [
+        PhaseInput(
+            p.phase_number, p.green_s, p.yellow_s, p.all_red_s, p.effective_source,
+            p.effective_green_s if p.effective_source in {"measured", "declared"} else None,
+            p.lost_time_s,
+        )
+        for p in plan.phases
+    ]
+    green = {p.phase_number: p.effective_green_s if p.effective_green_s is not None else p.green_s
+             for p in plan.phases}
     groups = [
         replace(g, signal_phase=assignment.get(g.identifier, g.signal_phase))
         for g in base.lane_groups
@@ -240,7 +254,12 @@ def optimize(project: IntersectionProject, settings: SearchSettings) -> list[Sce
     minimum = base.minimum_green_s
     if minimum <= 0 or len(phases) < 2 or not all(p.yellow_s > 0 for p in phases):
         raise ValueError("Se necesitan al menos dos fases, verde mínimo y amarillos positivos.")
-    lower = max(settings.min_cycle, clearance + minimum * len(phases))
+    if any(p.lost_time_s is None for p in phases):
+        raise ValueError("Revisa la procedencia del verde efectivo antes de optimizar.")
+    # La alternativa conserva la pérdida efectiva implícita/medida de cada fase.
+    conversions = tuple(p.lost_time_s - p.yellow_s - p.all_red_s for p in phases)
+    minimum_greens = tuple(max(minimum, offset + 0.001) for offset in conversions)
+    lower = max(settings.min_cycle, clearance + sum(minimum_greens))
     upper = settings.max_cycle
     if settings.fixed_cycle:
         if not lower <= base.cycle_length_s <= upper:
@@ -279,18 +298,26 @@ def optimize(project: IntersectionProject, settings: SearchSettings) -> list[Sce
             for n in numbers
         ]
 
-    def candidate(cycle: float, weights: list[float], mapping: tuple[int, ...]) -> _Candidate:
+    def candidate(
+        cycle: float, weights: list[float], mapping: tuple[int, ...], *, effective=False,
+    ) -> _Candidate:
         cycle = min(upper, max(lower, round(cycle, 3)))
-        greens = tuple(_allocate_greens(weights, cycle - clearance, minimum))
-        return _Candidate(cycle, greens, mapping)
+        offsets = conversions if effective else (0.0,) * len(phases)
+        floor = [m - o for m, o in zip(minimum_greens, offsets, strict=True)]
+        budget = cycle - clearance - sum(offsets)
+        greens = _allocate_greens(weights, budget, floor)
+        shown_greens = tuple(g + o for g, o in zip(greens, offsets, strict=True))
+        return _Candidate(cycle, shown_greens, mapping)
 
     criticals = phase_ratios(assignment)
     total_critical = sum(criticals)
     if settings.method == "Webster" and total_critical >= 1:
         raise ValueError("Webster no produce ciclo teórico finito si la suma crítica es ≥ 1.")
-    lost_time = base.signal_lost_time_s * len(phases)
+    legacy = all(p.effective_source == "legacy" for p in phases)
+    lost_time = (base.signal_lost_time_s * len(phases) if legacy else
+                 sum(p.lost_time_s for p in phases))
     cycle = (1.5 * lost_time + 5) / (1 - total_critical) if total_critical < 1 else upper
-    webster = candidate(cycle, criticals, assignment)
+    webster = candidate(cycle, criticals, assignment, effective=True)
     original = candidate(base.cycle_length_s, [p.green_s for p in phases], assignment)
     cache: dict[_Candidate, Metrics] = {}
 
@@ -309,6 +336,9 @@ def optimize(project: IntersectionProject, settings: SearchSettings) -> list[Sce
                     old.all_red_s,
                     start,
                     end,
+                    effective_green_s=green + old.yellow_s + old.all_red_s - old.lost_time_s,
+                    effective_source="legacy" if legacy else "loss",
+                    lost_time_s=None if legacy else old.lost_time_s,
                 )
             )
             start = end

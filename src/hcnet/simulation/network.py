@@ -8,15 +8,16 @@ from pathlib import Path
 from random import Random
 from xml.etree import ElementTree as ET
 
-from hcnet.domain.calculations import calculate_intersection
 from hcnet.domain.lane_distribution import distribute_lanes, lane_rates
 from hcnet.domain.models import IntersectionProject, MovementInput, SignalOptimizationResult
 from hcnet.domain.signals import (
     phase_diagnostics,
     prepare_project,
+    program_issues,
     receiving_lane,
     timeline,
 )
+from hcnet.domain.validation import validate_project
 from hcnet.simulation.options import FleetType, SimulationOptions
 
 
@@ -46,30 +47,34 @@ def write_xml(path: Path, root: ET.Element) -> None:
 def simulation_program(project: IntersectionProject) -> tuple[
     IntersectionProject, SignalOptimizationResult,
 ]:
-    calculate_intersection(project)
-    project = prepare_project(project)
-    conflicts = [
-        message for severity, message in phase_diagnostics(project, modeled_receiving=True)
-        if severity == "error"
-    ]
-    if conflicts:
-        raise ValueError("\n".join(conflicts))
-    program = timeline(project)
-    if program is None or not isclose(
-        program.phases[-1].end_s, program.cycle_length_s, abs_tol=0.01
-    ):
-        raise ValueError("SUMO requiere un programa completo de verdes, amarillos y todo rojo.")
-    if any(p.green_s <= 0 or p.yellow_s <= 0 or p.all_red_s < 0 for p in program.phases):
-        raise ValueError("El programa semafórico contiene intervalos no representables.")
-    if not {g.signal_phase for g in project.lane_groups} <= {
-        p.phase_number for p in program.phases
-    }:
-        raise ValueError("Hay movimientos sin una fase válida.")
+    project, program, _ = _network_inputs(project)
     return project, program
 
 
-def write_network(project: IntersectionProject, directory: Path) -> Network:
-    project, program = simulation_program(project)
+def _network_inputs(project: IntersectionProject) -> tuple[
+    IntersectionProject, SignalOptimizationResult, dict[tuple[str, str], dict[int, float]],
+]:
+    # G es un factor común en el reparto de la fase, independiente del g analítico.
+    project = prepare_project(project, analytical=False)
+    issues = program_issues(project)
+    if issues:
+        raise ValueError("SUMO requiere un programa completo. " + "\n".join(issues))
+    errors = [
+        issue.display(project) for issue in validate_project(project)
+        if issue.severity == "error" and issue.field not in {
+            "analysis_period_h", "signal_lost_time_s", "initial_queue_delay_s_veh",
+            "progression_factor", "upstream_filtering_factor", "incremental_delay_factor",
+            "average_vehicle_spacing_m",
+        }
+    ]
+    errors.extend(
+        message for severity, message in phase_diagnostics(project, modeled_receiving=True)
+        if severity == "error"
+    )
+    if errors:
+        raise ValueError("\n".join(errors))
+    program = timeline(project)
+    assert program is not None
     allocation = defaultdict(dict)
     for row in distribute_lanes(project, lane_rates(project)):
         allocation[row.group_id, row.destination][row.lane] = row.fraction
@@ -78,6 +83,31 @@ def write_network(project: IntersectionProject, directory: Path) -> Network:
         abs((a.azimuth - b.azimuth + 180) % 360 - 180) < 10 for a, b in combinations(branches, 2)
     ):
         raise ValueError("Los ejes de dos ramales están demasiado próximos para generar la red.")
+    for branch in branches:
+        groups = [g for g in project.lane_groups if g.origin_branch == branch.code]
+        if len({g.approach_length_m for g in groups}) > 1:
+            raise ValueError(f"Ramal {branch.code}: define una longitud común para sus carriles.")
+        turns = set()
+        for i in range(1, branch.inbound_lanes + 1):
+            uses = [g for g in groups if i in g.lane_indices]
+            if len({(g.free_flow_speed_kmh, g.lane_width_m) for g in uses}) > 1:
+                raise ValueError(f"Ramal {branch.code}, carril {i}: geometría contradictoria.")
+            for group in uses:
+                if not group.movements and len(group.destination_branches) != 1:
+                    raise ValueError(f"{group.label}: captura los aforos por destino para simular.")
+                for destination in group.destination_branches:
+                    key = (i, destination)
+                    if key in turns:
+                        raise ValueError(
+                            f"{group.label}: un giro se asignó dos veces al mismo carril."
+                        )
+                    turns.add(key)
+    return project, program, dict(allocation)
+
+
+def write_network(project: IntersectionProject, directory: Path) -> Network:
+    project, program, allocation = _network_inputs(project)
+    branches = project.active_branches
     ids = {branch.code: str(index) for index, branch in enumerate(branches)}
     inbound = {branch.code: branch.inbound_lanes for branch in branches}
     outbound = {branch.code: branch.outbound_lanes for branch in branches}
@@ -88,8 +118,6 @@ def write_network(project: IntersectionProject, directory: Path) -> Network:
     links = {}
     for branch in branches:
         groups = [g for g in project.lane_groups if g.origin_branch == branch.code]
-        if len({g.approach_length_m for g in groups}) > 1:
-            raise ValueError(f"Ramal {branch.code}: define una longitud común para sus carriles.")
         length = groups[0].approach_length_m if groups else 150.0
         speed = groups[0].free_flow_speed_kmh / 3.6 if groups else 40 / 3.6
         angle = radians(branch.azimuth)
@@ -131,8 +159,6 @@ def write_network(project: IntersectionProject, directory: Path) -> Network:
         for lane in range(1, inbound[branch.code] + 1):
             uses = [g for g in groups if lane in g.lane_indices]
             geometry = {(g.free_flow_speed_kmh, g.lane_width_m) for g in uses}
-            if len(geometry) > 1:
-                raise ValueError(f"Ramal {branch.code}, carril {lane}: geometría contradictoria.")
             if uses:
                 lane_speed, width = geometry.pop()
                 ET.SubElement(
@@ -146,8 +172,6 @@ def write_network(project: IntersectionProject, directory: Path) -> Network:
         for group in groups:
             movements = [m for m in group.movements if m.enabled]
             if not movements:
-                if len(group.destination_branches) != 1:
-                    raise ValueError(f"{group.label}: captura los aforos por destino para simular.")
                 movements = [
                     MovementInput(
                         group.destination_branches[0],
@@ -170,10 +194,6 @@ def write_network(project: IntersectionProject, directory: Path) -> Network:
                 routes.append(route)
                 for lane in route.lanes:
                     link = (route.origin, route.destination, lane - 1)
-                    if link in links:
-                        raise ValueError(
-                            f"{group.label}: un giro se asignó dos veces al mismo carril."
-                        )
                     links[link] = (
                         group.signal_phase,
                         "g" if move.operation == "Permisivo" else "G",

@@ -2,6 +2,17 @@
 
 Todos los cambios relevantes de HCNet Transport se documentan en este archivo.
 
+## 3.7.1 · 2026-12-05
+
+- Los estudios de intersección abren con colas analíticas parciales. SUMO comprueba la red y
+  el programa real de forma independiente de la disponibilidad de demora, P95, viaje y LOS.
+- Editor de fases accesible desde las bandas, saldo del ciclo visible y recuperación editable
+  de tiempos. El esquema 10 distingue verde real y efectivo y conserva la interpretación
+  legada hasta confirmación.
+- Exportación LaTeX del estudio simulado con métricas ausentes identificadas, corridas
+  anteriores consultables y diagnóstico técnico local.
+- [Guía del programa semafórico y de los estudios](docs/PROGRAMA_Y_ESTUDIOS.md).
+
 ## 3.7.0 · 2026-12-05
 
 - Configuración de carriles compartidos con reparto equilibrado, uniforme o manual, captura

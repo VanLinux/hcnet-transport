@@ -612,3 +612,82 @@ def test_shared_lane_dialog_manual_validation_and_cancel(app):
     assert not window.optimize_button.isEnabled()
     window.dirty = False
     window.close()
+
+
+def test_phase_editor_suggests_g_and_shows_incomplete_program(app):
+    from hcnet.domain.models import IntersectionProject, PhaseInput
+    from hcnet.ui.phase_dialogs import PhaseFields
+
+    project = IntersectionProject(
+        cycle_length_s=120, signal_lost_time_s=5,
+        lane_groups=[LaneGroupInput(effective_green_s=48, signal_phase=1)],
+    )
+    fields = PhaseFields(project, 1)
+    assert fields.green.value() == 49
+    assert "48 s" in fields.record.text()
+    assert "propuesto" in fields.record.text()
+    assert fields.value().lost_time == 5
+    project.lane_groups.append(LaneGroupInput(
+        origin_branch="C", destination_branches=("A",), effective_green_s=39, signal_phase=1,
+    ))
+    conflict = PhaseFields(project, 1)
+    assert "39 s, 48 s" in conflict.record.text()
+    assert conflict.green.value() == 0
+    assert conflict.issue()
+
+    window = MainWindow()
+    project.phases = [PhaseInput(1, 48, 3, 1), PhaseInput(2, 30, 3, 1), PhaseInput(3, 27, 3, 1)]
+    window._load_project_into_ui(project)
+    assert "+3.00" in window.optimization_summary.text()
+    assert "faltan 3 s" in window.phase_editor.status.text()
+    assert not window.play_button.isEnabled()
+    window._focus_phase_editor()
+    assert window.tabs.currentWidget() is window.signals_tab
+    project.phases = [PhaseInput(1, 49, 3, 1), PhaseInput(2, 31, 3, 1), PhaseInput(3, 28, 3, 1)]
+    window._load_project_into_ui(project)
+    assert window.play_button.isEnabled()
+    assert window.displayed_timeline.phases[-1].end_s == 120
+    window.dirty = False
+    window.close()
+
+
+def test_static_queue_shows_mixed_and_zero_values(app):
+    from hcnet.domain.models import IntersectionProject, MovementInput
+    from hcnet.ui.queue_view import QueueView
+
+    project = IntersectionProject(cycle_length_s=100, lane_groups=[
+        LaneGroupInput(origin_branch="A", destination_branches=("C",), lane_indices=(1, 2),
+                       lanes=2, signal_phase=1, movements=(MovementInput("C", 200),)),
+        LaneGroupInput(origin_branch="A", destination_branches=("B",), lane_indices=(2,),
+                       signal_phase=2, movements=(MovementInput("B", 100),)),
+        LaneGroupInput(origin_branch="C", destination_branches=("A",), lane_indices=(1,),
+                       signal_phase=1, movements=(MovementInput("A", 0),)),
+    ])
+    view = QueueView()
+    view.set_study(project, None)
+    assert "Ramal A: cola del ramal completo no estimable" in view.summary.text()
+    assert "Ramal C: 0.0 m" in view.summary.text()
+    assert ("A", None) not in view.sketch.queue_bands
+    assert view.sketch.queue_bands["C", None] == 0
+    view.by_lane.setChecked(True)
+    assert view.sketch.queue_bands["A", 1] > 0
+    assert ("A", 2) not in view.sketch.queue_bands
+    assert not view.play.isEnabled()
+
+
+def test_unexpected_study_diagnostic_has_traceback_without_private_values(app, monkeypatch):
+    from hcnet.ui import main_window
+
+    window = MainWindow()
+    emitted = []
+
+    def fail(*_args):
+        raise TypeError("dato personal de una ruta")
+
+    monkeypatch.setattr(main_window, "IntersectionStudies", fail)
+    monkeypatch.setattr(main_window, "show_diagnostic", lambda *args: emitted.append(args[-1]))
+    window._open_studies()
+    assert "TypeError" in emitted[0]
+    assert "main_window.py:" in emitted[0] and "en fail" in emitted[0]
+    assert "dato personal" not in emitted[0]
+    window.close()

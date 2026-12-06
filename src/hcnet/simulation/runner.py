@@ -24,6 +24,10 @@ class SimulationCancelled(Exception):
     """El usuario detuvo el experimento."""
 
 
+class SimulationProcessError(ValueError):
+    """SUMO o netconvert no completaron el proceso externo."""
+
+
 def _command(args: list[str], directory: Path, cancel: Event) -> str:
     deadline = monotonic() + 600
     log = directory / "engine.log"
@@ -44,13 +48,15 @@ def _command(args: list[str], directory: Path, cancel: Event) -> str:
                 _stop_process(process)
                 if cancel.is_set():
                     raise SimulationCancelled()
-                raise ValueError(f"{Path(args[0]).name} excedió el tiempo máximo de ejecución.")
+                raise SimulationProcessError(
+                    f"{Path(args[0]).name} excedió el tiempo máximo de ejecución."
+                )
         code = process.returncode
         stream.seek(0, 2)
         stream.seek(max(0, stream.tell() - 4000))
         output = stream.read().decode(errors="replace")
     if code:
-        raise ValueError(f"{Path(args[0]).name}: {output.strip()}")
+        raise SimulationProcessError(f"{Path(args[0]).name}: {output.strip()}")
     return output
 
 

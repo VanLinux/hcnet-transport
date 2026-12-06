@@ -8,7 +8,7 @@ Manual* (HCM).
 
 [![Pruebas](https://github.com/VanLinux/hcnet-transport/actions/workflows/tests.yml/badge.svg)](https://github.com/VanLinux/hcnet-transport/actions/workflows/tests.yml)
 [![Licencia: GPL v3](https://img.shields.io/badge/Licencia-GPLv3-blue.svg)](LICENSE)
-[![Versión](https://img.shields.io/badge/versión-3.7.0-3f444b.svg)](CHANGELOG.md)
+[![Versión](https://img.shields.io/badge/versión-3.7.1-3f444b.svg)](CHANGELOG.md)
 
 ## Versión 3.3
 
@@ -147,6 +147,8 @@ python3 -m venv .venv  # Solo la primera vez
 .venv/bin/python -m pip install -e .
 .venv/bin/hcnet
 ```
+
+[Programa semafórico, colas y estudios de intersección](docs/PROGRAMA_Y_ESTUDIOS.md)
 
 ## Uso básico
 

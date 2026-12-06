@@ -9,7 +9,13 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from hcnet.domain.models import IntersectionProject, IntersectionResult
-from hcnet.domain.reporting import general_latex, latex_report, roundabout_latex, transit_latex
+from hcnet.domain.reporting import (
+    general_latex,
+    latex_report,
+    roundabout_latex,
+    studies_latex,
+    transit_latex,
+)
 from hcnet.domain.roundabout_reporting import report as roundabout_engineering_report
 from hcnet.domain.signals import prepare_project
 from hcnet.domain.transit_reporting import report as transit_engineering_report
@@ -148,6 +154,10 @@ def export_report_tex(
 
     destination = Path(path)
     return _atomic_write_text(destination, latex_report(project, result))
+
+
+def export_study_tex(project: IntersectionProject, key: str, path: str | Path) -> Path:
+    return _atomic_write_text(Path(path), studies_latex(project, key))
 
 
 def export_transit_tex(project: IntersectionProject, path: str | Path) -> Path:
