@@ -12,10 +12,12 @@ from PySide6.QtWidgets import QApplication
 
 from hcnet import __version__
 from hcnet.domain.sample import demonstration_project
-from hcnet.io.project import load_project, save_project
+from hcnet.io.project import export_general_tex, load_project, save_project
 from hcnet.simulation.options import DEFAULT_FLEET, SimulationOptions, locate_sumo
 from hcnet.simulation.runner import SimulationCancelled, _command, simulate
 from hcnet.ui.main_window import MainWindow
+from hcnet.ui.updates import AboutDialog
+from hcnet.updates import Release, version_tuple
 
 
 def main() -> None:
@@ -40,6 +42,38 @@ def main() -> None:
     assert window.workspaces.currentWidget() is window.scope_tab
     assert QFontInfo(window.font()).family() == "CMU Serif"
     assert not QIcon(str(installation / "HCNet.ico")).pixmap(32, 32).isNull()
+    dialog = AboutDialog(window, "HCNet Transport")
+    dialog.show()
+    dialog.show_result(Release(version_tuple(__version__), f"v{__version__}"), "")
+    assert "última versión" in dialog.status.text()
+    dialog.show_result(Release((99, 0, 0), "v99.0.0"), "")
+    assert dialog.download.isVisible() and "99.0.0" in dialog.status.text()
+    dialog.show_result(None, "Sin conexión")
+    assert not dialog.download.isVisible()
+    dialog.close()
+
+    window.load_demo()
+    assert window.calculate(switch_tab=False)
+    assert window.last_result.lane_groups
+    assert window.last_transit_result.service_frequency_bus_h > 0
+    assert window.optimize_signal_plan()
+    window._select_workspace("roundabout")
+    for index in (0, 4, 6):
+        window.roundabout_engineering.load_case(index)
+        assert window.roundabout_engineering.run_current()
+    window._select_workspace("transit")
+    for index in (0, 1):
+        window.transit_tab.engineering.load_demonstration(index)
+        assert window.transit_tab.engineering.run_current()
+    app.processEvents()
+    with tempfile.TemporaryDirectory() as work:
+        saved = save_project(window._project_from_ui(), Path(work) / "estudio integral.hcnet")
+        restored = load_project(saved)
+        assert restored.scenarios
+        assert restored.roundabout_engineering and restored.transit_engineering
+        document = export_general_tex(restored, Path(work) / "estudio.tex")
+        assert document.is_file()
+    window.dirty = False
     window.close()
     print("Arranque, tipografía e icono verificados.", flush=True)
 

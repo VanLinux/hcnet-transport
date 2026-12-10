@@ -29,6 +29,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, LPWSTR arguments, in
         return startup_error();
     *separator = L'\0';
 
+    wchar_t updating[PATH_CAPACITY];
+    if (swprintf(updating, PATH_CAPACITY, L"%ls\\.hcnet-update", folder) < 0)
+        return startup_error();
+    if (GetFileAttributesW(updating) != INVALID_FILE_ATTRIBUTES) {
+        MessageBoxW(NULL, L"Hay una actualización pendiente. Vuelve a ejecutar el instalador.",
+                    L"HCNet Transport", MB_OK | MB_ICONWARNING);
+        return 1;
+    }
+
     if (swprintf(python, PATH_CAPACITY, L"%ls\\runtime\\pythonw.exe", folder) < 0
         || swprintf(command, sizeof(command) / sizeof(command[0]),
                    L"\"%ls\" -B \"%ls\\runtime\\iniciar_hcnet.pyw\"", python, folder) < 0)

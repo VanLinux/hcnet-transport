@@ -57,16 +57,18 @@ def _chart(chart):
         r"\begin{center}",
         r"\textbf{" + _escape(chart["title"]) + "}",
         r"\par",
+        r"\smallskip",
+        r"{\scriptsize " + _escape(chart["y"]) + r"}\par",
         r"\begin{picture}(300,117)",
         r"\Line(42,29)(286,29)\Line(42,29)(42,105)",
-        rf"\put(3,108){{\scriptsize {_escape(chart['y'])}}}",
-        rf"\put(245,1){{\scriptsize {_escape(chart['x'])}}}",
+
     ]
     for i in range(5):
         dx, dy = 42 + i * 60, 29 + i * 18
         if not chart.get("bars"):
-            lines.append(rf"\put({dx},14){{\scriptsize {xmax * i / 4:.3g}}}")
-        lines.append(rf"\put(4,{dy}){{\scriptsize {ymin + (ymax - ymin) * i / 4:.3g}}}")
+            lines.append(rf"\put({dx},14){{\makebox(0,0){{\scriptsize {xmax * i / 4:.3g}}}}}")
+        value = ymin + (ymax - ymin) * i / 4
+        lines.append(rf"\put(0,{dy}){{\makebox(37,0)[r]{{\scriptsize {value:.3g}}}}}")
     legend = []
     colors = ("blue!65!black", "orange!70!black", "green!55!black", "magenta!65!black")
     for i, (name, values) in enumerate(chart_series.items()):
@@ -87,7 +89,8 @@ def _chart(chart):
         else:
             lines.extend(rf"\put({x:.2f},{y:.2f}){{\circle*{{3}}}}" for x, y in coords)
         lines.append("}")
-    lines.extend([r"\end{picture}\par", r"\quad ".join(legend), r"\end{center}"])
+    lines.extend([r"\end{picture}\par", r"{\scriptsize " + _escape(chart["x"]) + r"}\par",
+                  r"\smallskip", r"\quad ".join(legend), r"\end{center}"])
     return lines
 
 

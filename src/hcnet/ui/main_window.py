@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
@@ -2171,10 +2172,7 @@ class MainWindow(QMainWindow):
             event.ignore()
 
     def show_about(self) -> None:
-        QMessageBox.about(
-            self,
-            "Acerca de HCNet Transport",
-            f"""
+        description = f"""
             <h2>HCNet Transport {__version__}</h2>
             <p><b>Highway Capacity and Network Evaluation Tool</b></p>
             <p>Software libre y educativo para el análisis de capacidad, desempeño
@@ -2183,8 +2181,15 @@ class MainWindow(QMainWindow):
             <p>Licencia GNU GPL v3.0</p>
             <p><small>Proyecto independiente, no afiliado ni certificado por TRB,
             National Academies, McTrans o HCS.</small></p>
-            """,
-        )
+            """
+        if sys.platform == "win32":
+            from hcnet.ui.updates import AboutDialog
+
+            dialog = AboutDialog(self, description)
+            dialog.exec()
+            dialog.deleteLater()
+        else:
+            QMessageBox.about(self, "Acerca de HCNet Transport", description)
 
 
 def _safe_filename(value: str) -> str:

@@ -2,6 +2,16 @@
 
 Todos los cambios relevantes de HCNet Transport se documentan en este archivo.
 
+## 3.7.2 · 2026-12-10
+
+- Consulta manual de actualizaciones de Windows en Acerca de, con comparación numérica,
+  paginación, verificación del instalador publicado y mensajes de conexión.
+- Instalador NSIS acumulativo con inventario, conservación de ubicación y datos, bloqueo
+  de procesos y versiones superiores, respaldo y recuperación de archivos administrados.
+- Distribución adaptable de las leyendas, títulos y ejes de gráficas de rotondas y
+  transporte público, y alineación de las etiquetas en la exportación LaTeX.
+- Pruebas de actualización desde las cuatro versiones publicadas con instalador Windows.
+
 ## 3.7.1 · 2026-12-05
 
 - Los estudios de intersección abren con colas analíticas parciales. SUMO comprueba la red y

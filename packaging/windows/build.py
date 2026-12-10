@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -191,6 +192,27 @@ END
     )
 
 
+def installer_inventory(payload: Path, version: str) -> None:
+    """Genera el inventario de los archivos que administra el instalador."""
+    manifest = ".hcnet-installed.json"
+    names = sorted({
+        p.relative_to(payload).as_posix() for p in payload.rglob("*") if p.is_file()
+    } | {manifest, "Desinstalar.exe"})
+    (payload / manifest).write_text(
+        json.dumps({"version": version, "files": names}, ensure_ascii=False), encoding="utf-8",
+    )
+    # La desinstalación tampoco elimina carpetas de forma recursiva.
+    lines = [f'Delete "$INSTDIR\\{name.replace("/", chr(92))}"' for name in names]
+    dirs = {
+        parent for name in names for parent in PurePosixPath(name).parents if str(parent) != "."
+    }
+    lines.extend(
+        f'RMDir "$INSTDIR\\{str(parent).replace("/", chr(92))}"'
+        for parent in sorted(dirs, key=lambda p: (-len(p.parts), str(p)))
+    )
+    (payload.parent / "uninstall-files.nsh").write_text("\n".join(lines), encoding="utf-8")
+
+
 def build(args: argparse.Namespace) -> None:
     project = tomllib.loads((args.source / "pyproject.toml").read_text(encoding="utf-8"))
     version = project["project"]["version"]
@@ -215,6 +237,7 @@ def build(args: argparse.Namespace) -> None:
         banner = Path(work) / "banner.bmp"
         make_icon(args.source / "src/hcnet/resources/hcnet.svg", payload / "HCNet.ico", banner)
         build_launcher(version, args.zig, payload)
+        installer_inventory(payload, version)
         size = sum(file.stat().st_size for file in payload.rglob("*") if file.is_file())
         option = "/" if os.name == "nt" else "-"
         subprocess.run(
@@ -222,6 +245,7 @@ def build(args: argparse.Namespace) -> None:
                 args.makensis, f"{option}V3", f"{option}DVERSION={version}",
                 f"{option}DFILE_VERSION={version}.0", f"{option}DPAYLOAD={payload}",
                 f"{option}DOUTPUT={args.output}", f"{option}DBANNER={banner}",
+                f"{option}DUNINSTALL_FILES={payload.parent / 'uninstall-files.nsh'}",
                 f"{option}DSIZE_KIB={(size + 1023) // 1024}", HERE / "installer.nsi",
             ],
             check=True,
