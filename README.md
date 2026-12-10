@@ -8,7 +8,15 @@ Manual* (HCM).
 
 [![Pruebas](https://github.com/VanLinux/hcnet-transport/actions/workflows/tests.yml/badge.svg)](https://github.com/VanLinux/hcnet-transport/actions/workflows/tests.yml)
 [![Licencia: GPL v3](https://img.shields.io/badge/Licencia-GPLv3-blue.svg)](LICENSE)
-[![Versión](https://img.shields.io/badge/versión-3.7.1-3f444b.svg)](CHANGELOG.md)
+[![Versión](https://img.shields.io/badge/versión-3.7.2-3f444b.svg)](CHANGELOG.md)
+
+## Windows 11: instalación y actualizaciones
+
+Descarga el [instalador completo para Windows](https://github.com/VanLinux/hcnet-transport/releases/latest).
+Desde 3.7.2, **Ayuda → Acerca de → Buscar actualizaciones** comprueba las publicaciones
+estables de Windows. Guarda el estudio y cierra HCNet antes de ejecutar el nuevo instalador:
+puedes instalarlo sobre las versiones anteriores sin desinstalarlas. Consulta el
+[procedimiento de actualización](docs/ACTUALIZACION_WINDOWS.md).
 
 ## Versión 3.3
 

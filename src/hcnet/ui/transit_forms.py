@@ -2,8 +2,8 @@
 
 from math import isfinite
 
-from PySide6.QtCore import QRectF, Qt
-from PySide6.QtGui import QColor, QPainter, QPen
+from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtGui import QColor, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -201,17 +201,63 @@ class Form(QWidget):
 
 class TransitPlot(QWidget):
     colors = ("#197eaa", "#e17634", "#43976b", "#b35eaa")
+    padding = 12
 
     def __init__(self):
         super().__init__()
+        self.setMinimumWidth(240)
         self.setMinimumHeight(230)
         self.charts = []
 
     def set_charts(self, charts):
-        self.charts = [chart for chart in charts if chart.get("series")]
+        self.charts = [
+            {**chart, "series": {
+                name: points for name, points in chart["series"].items() if points
+            }}
+            for chart in charts if any(chart.get("series", {}).values())
+        ]
         self.setVisible(bool(self.charts))
-        self.setMinimumHeight(220 * max(1, len(self.charts)))
+        self._adjust_height()
         self.update()
+
+    def _header(self, chart, width, metrics):
+        """Mide las líneas antes de reservar el área de trazado."""
+        pad = self.padding
+        usable = max(1, width - 2 * pad)
+        text_rows = [chart["title"]]
+        if chart["y"] != chart["title"]:
+            text_rows.append(chart["y"])
+        rows = []
+        y = pad
+        flags = Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignLeft
+        for value in text_rows:
+            h = metrics.boundingRect(0, 0, int(usable), 10000, int(flags), value).height()
+            rows.append((QRectF(pad, y, usable, h), value))
+            y += h + 5
+        legend = []
+        x = pad
+        row_height = metrics.height() + 6
+        for i, name in enumerate(chart["series"]):
+            name = metrics.elidedText(name, Qt.TextElideMode.ElideRight, int(usable - 25))
+            entry_width = metrics.horizontalAdvance(name) + 34
+            if x > pad and x + entry_width > width - pad:
+                x = pad
+                y += row_height
+            legend.append((x, y, name, self.colors[i % len(self.colors)]))
+            x += entry_width
+        return rows, legend, y + row_height + 8
+
+    def _adjust_height(self):
+        metrics = QFontMetrics(self.font())
+        minimum = sum(
+            self._header(chart, self.width(), metrics)[2] + 135 + 3 * metrics.height()
+            for chart in self.charts
+        )
+        self.setMinimumHeight(max(230, minimum))
+
+    def resizeEvent(self, event):  # noqa: N802
+        super().resizeEvent(event)
+        self._adjust_height()
 
     def paintEvent(self, _event):  # noqa: N802
         painter = QPainter(self)
@@ -219,54 +265,76 @@ class TransitPlot(QWidget):
         palette = self.palette()
         ink = palette.text().color()
         painter.fillRect(self.rect(), palette.base())
-        height = self.height() / max(1, len(self.charts))
-        for index, chart in enumerate(self.charts):
-            area = QRectF(57, index * height + 49, max(40, self.width() - 83), height - 96)
+        fm = painter.fontMetrics()
+        headers = [self._header(chart, self.width(), fm) for chart in self.charts]
+        extra = max(0, self.height() - self.minimumHeight()) / max(1, len(headers))
+        offset = 0
+        for chart, (rows, legend, top) in zip(self.charts, headers, strict=True):
+            pad = self.padding
             series = chart["series"]
-            xmax = max((x for values in series.values() for x, _ in values), default=1) or 1
-            xmax += 0.5 if chart.get("bars") else 0
-            ymin = min(0, min((y for values in series.values() for _, y in values), default=0))
-            ymax = max((y for values in series.values() for _, y in values), default=1)
+            xmax = max(x for values in series.values() for x, _ in values) or 1
+            bars = chart.get("bars")
+            xmax += 0.5 if bars else 0
+            ymin = min(0, min(y for values in series.values() for _, y in values))
+            ymax = max(y for values in series.values() for _, y in values)
             ymax = ymax if ymax > ymin else ymin + 1
+            labels = [f"{ymin + i / 4 * (ymax - ymin):.3g}" for i in range(5)]
+            left = pad + max(map(fm.horizontalAdvance, labels)) + 10
+            right = pad + fm.horizontalAdvance(f"{xmax:.3g}") / 2
+            area = QRectF(left, offset + top, max(1, self.width() - left - right), 135 + extra)
             painter.setPen(ink)
-            painter.drawText(15, int(area.top() - 32), chart["title"])
-            painter.drawText(15, int(area.top() - 12), chart["y"])
-            painter.drawText(int(area.right()) - 100, int(area.bottom() + 37), chart["x"])
-            for tick in range(5):
-                value = tick / 4
-                h = area.bottom() - value * area.height()
-                w = area.left() + value * area.width()
-                painter.setPen(QPen(palette.mid().color(), 0.7))
-                painter.drawLine(area.left(), h, area.right(), h)
+            for rect, value in rows:
+                painter.drawText(rect.translated(0, offset), Qt.TextFlag.TextWordWrap, value)
+            for x, y, name, color in legend:
+                y += offset
+                painter.setPen(QPen(QColor(color), 2))
+                painter.drawLine(QPointF(x, y + fm.height()/2), QPointF(x+15, y+fm.height()/2))
                 painter.setPen(ink)
-                painter.drawText(7, int(h + 4), f"{ymin + value * (ymax - ymin):.3g}")
-                if not chart.get("bars"):
-                    painter.drawText(int(w - 9), int(area.bottom() + 18), f"{value * xmax:.3g}")
-            xlegend = area.left() + 50
+                painter.drawText(QPointF(x + 20, y + fm.ascent()), name)
+            for i, value in enumerate(labels):
+                y = area.bottom() - i * area.height() / 4
+                painter.setPen(QPen(palette.mid().color(), 0.7))
+                painter.drawLine(QPointF(area.left(), y), QPointF(area.right(), y))
+                painter.setPen(ink)
+                painter.drawText(QRectF(pad, y-fm.height()/2, left-pad-8, fm.height()),
+                                 Qt.AlignmentFlag.AlignRight, value)
+            tick_width = max(fm.horizontalAdvance(f"{i*xmax/4:.3g}") for i in range(5)) + 12
+            count = max(1, min(4, int(area.width() / tick_width)))
+            if not bars:
+                for i in range(count+1):
+                    value = i * xmax / count
+                    x = area.left() + i * area.width() / count
+                    rect = QRectF(x-tick_width/2, area.bottom()+5, tick_width, fm.height())
+                    rect.moveLeft(max(pad, min(rect.left(), self.width()-pad-tick_width)))
+                    painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, f"{value:.3g}")
+            painter.save()
+            painter.setClipRect(area.adjusted(-2, -2, 2, 2))
+            baseline = area.bottom() + ymin * area.height() / (ymax-ymin)
             for i, (name, points) in enumerate(series.items()):
                 color = QColor(self.colors[i % len(self.colors)])
                 painter.setPen(QPen(color, 2))
+                painter.setBrush(color)
                 positions = [
-                    (
-                        area.left() + x * area.width() / xmax,
-                        area.bottom() - (y - ymin) * area.height() / (ymax - ymin),
-                    )
+                    QPointF(area.left() + x * area.width() / xmax,
+                            area.bottom() - (y - ymin) * area.height() / (ymax - ymin))
                     for x, y in points
                 ]
-                if chart.get("bars"):
-                    painter.setBrush(color)
-                    bar_width = min(60, area.width() / (len(series) * 3))
-                    for x, y in positions:
-                        painter.drawRect(QRectF(x - bar_width / 2, y, bar_width, area.bottom() - y))
+                if bars:
+                    bar_width = min(60, area.width() / (max(1, len(series)) * 3))
+                    for point in positions:
+                        painter.drawRect(QRectF(point.x()-bar_width/2, min(point.y(), baseline),
+                                                bar_width, abs(baseline-point.y())))
                 elif name not in chart.get("markers", []):
-                    for (x1, y1), (x2, y2) in zip(positions, positions[1:], strict=False):
-                        painter.drawLine(x1, y1, x2, y2)
-                for x, y in positions:
-                    painter.drawEllipse(QRectF(x - 2, y - 2, 4, 4))
-                painter.drawLine(xlegend, area.top() - 15, xlegend + 14, area.top() - 15)
-                painter.setPen(ink)
-                painter.drawText(int(xlegend + 17), int(area.top() - 12), name)
-                xlegend += painter.fontMetrics().horizontalAdvance(name) + 28
+                    for a, b in zip(positions, positions[1:], strict=False):
+                        painter.drawLine(a, b)
+                for point in positions:
+                    painter.drawEllipse(point, 2, 2)
+            painter.restore()
+            painter.setPen(ink)
+            xlabel = fm.elidedText(chart["x"], Qt.TextElideMode.ElideRight, int(area.width()))
+            painter.drawText(QRectF(left, area.bottom()+fm.height()+9, area.width(), fm.height()),
+                             Qt.AlignmentFlag.AlignCenter, xlabel)
+            offset = area.bottom() + 3 * fm.height()
         painter.end()
 
 

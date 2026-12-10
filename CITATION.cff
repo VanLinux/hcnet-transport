@@ -2,8 +2,8 @@ cff-version: 1.2.0
 message: "Si utilizas HCNet Transport en docencia o investigación, cita este software."
 title: "HCNet Transport"
 type: software
-version: 3.7.1
-date-released: 2026-12-05
+version: 3.7.2
+date-released: 2026-12-10
 authors:
   - family-names: "Benítez García"
     given-names: "Héctor Alonso"
